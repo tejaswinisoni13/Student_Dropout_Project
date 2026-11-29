@@ -367,7 +367,7 @@ def plot(fig, key=None):
         st.markdown('<div class="empty">Not enough data available to draw this chart.</div>',
                     unsafe_allow_html=True)
     else:
-        st.plotly_chart(fig, use_container_width=True, key=key)
+        st.plotly_chart(fig, use_container_width=True, key=key, theme=None)
 
 
 def has_values(df, col):
@@ -1196,7 +1196,7 @@ def page_risk():
                          category_orders={"cluster": TIERS, "Grade": GRADES}, barmode="stack")
             fig.update_layout(xaxis_title="Risk tier")
             st.plotly_chart(style_fig(fig, 260, "Filtered students by tier and grade", legend=True),
-                            use_container_width=True, key="rk_chart")
+                use_container_width=True, key="rk_chart", theme=None)
 
 
 # ----------------------------------------------------------------------------
