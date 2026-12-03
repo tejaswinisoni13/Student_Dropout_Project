@@ -1,6 +1,6 @@
 """
 Shared data-preprocessing and K-Means pipeline for the Student Performance
-Analytics Dashboard. Supports 'mtech' and 'xapi' schemas automatically.
+Analytics Dashboard. Supports 'mtech', 'xapi', and 'synthetic' schemas.
 """
 
 import numpy as np
@@ -46,13 +46,68 @@ XAPI_BINARY_MAP = {
 }
 XAPI_FEATURE_COLS = XAPI_NUMERIC_COLS + list(XAPI_BINARY_MAP.keys())
 
+# Schema 3: Synthetic academic & behavioral dataset (1,200 student records)
+SYNTHETIC_SUBJECT_COLS = [
+    "Subject_1_Marks",
+    "Subject_2_Marks",
+    "Subject_3_Marks",
+    "Subject_4_Marks",
+    "Subject_5_Marks",
+]
+SYNTHETIC_ASSESSMENT_COLS = [
+    "Midterm_Average",
+    "Final_Exam_Average",
+    "Assignment_Average",
+    "Quiz_Average",
+]
+SYNTHETIC_ATTENDANCE_RAW_COLS = ["Total_Classes", "Classes_Attended"]
+SYNTHETIC_ENGAGEMENT_NUM_COLS = [
+    "Attendance_Percentage",
+    "Previous_Semester_GPA",
+    "Current_Semester_GPA",
+    "Study_Hours_Per_Day",
+    "Assignment_Completion_Percentage",
+    "Previous_Backlogs",
+]
+SYNTHETIC_BINARY_MAP = {
+    "Extra_Class_Attended": {"no": 0, "false": 0, "0": 0, "yes": 1, "true": 1, "1": 1},
+    "Academic_Support": {"no": 0, "false": 0, "0": 0, "yes": 1, "true": 1, "1": 1},
+}
+SYNTHETIC_META_COLS = ["Course", "Semester"]
+SYNTHETIC_EXCLUDED_CLUSTER_COLS = {
+    "Student_ID",
+    "Student ID",
+    "Roll Number",
+    "Performance_Category",
+    "Dropout_Risk",
+    "Course",
+    "Semester",
+    "Total_Classes",
+    "Classes_Attended",
+}
+SYNTHETIC_FEATURE_COLS = (
+    SYNTHETIC_SUBJECT_COLS
+    + SYNTHETIC_ASSESSMENT_COLS
+    + SYNTHETIC_ENGAGEMENT_NUM_COLS
+    + list(SYNTHETIC_BINARY_MAP.keys())
+)
+SYNTHETIC_DETECTION_COLS = set(
+    SYNTHETIC_SUBJECT_COLS
+    + SYNTHETIC_ASSESSMENT_COLS
+    + SYNTHETIC_ATTENDANCE_RAW_COLS
+    + SYNTHETIC_ENGAGEMENT_NUM_COLS
+    + list(SYNTHETIC_BINARY_MAP.keys())
+    + ["Performance_Category", "Dropout_Risk"]
+)
+
 # Features where a HIGHER value is worse. They are flipped (1 - value) when the clusters are
-# ranked into tiers, so that e.g. more absence days lowers a cluster's performance score.
-HIGHER_IS_WORSE = {"StudentAbsenceDays"}
+# ranked into tiers, so that e.g. more absence days or backlogs lowers a cluster's score.
+HIGHER_IS_WORSE = {"StudentAbsenceDays", "Previous_Backlogs"}
 
 SCORE_LABELS = {
     "mtech": "Avg Academic Score",
     "xapi": "Avg Engagement Score",
+    "synthetic": "Avg Subject Marks (/100)",
 }
 
 CLUSTER_COLORS = {
@@ -69,11 +124,6 @@ RISK_LEVEL = {
 
 
 def tier_names(n_clusters: int = N_CLUSTERS) -> list:
-    """Tier names in display order (best to worst) for a given K.
-
-    K=2 -> High-Performing, At-Risk. K>=3 -> High-Performing, Moderate, At-Risk
-    (this matches how assign_risk_tiers names the groups).
-    """
     if n_clusters <= 2:
         return ["High-Performing", "At-Risk"]
     return ["High-Performing", "Moderate", "At-Risk"]
@@ -81,20 +131,35 @@ def tier_names(n_clusters: int = N_CLUSTERS) -> list:
 
 def clean_columns(df_raw: pd.DataFrame) -> pd.DataFrame:
     df = df_raw.copy()
-    df.columns = df.columns.astype(str).str.strip()
+    df.columns = [str(c).replace("\ufeff", "").strip() for c in df.columns]
     if "Roll Number" in df.columns and "Student ID" not in df.columns:
         df = df.rename(columns={"Roll Number": "Student ID"})
     return df
 
 
 def get_id_column(df: pd.DataFrame):
-    for candidate in ("Student ID", "Roll Number"):
+    for candidate in ("Student_ID", "Student ID", "Roll Number"):
         if candidate in df.columns:
             return candidate
     return None
 
 
+def is_synthetic_dataset(df: pd.DataFrame) -> bool:
+    """Return True only when the DataFrame clearly matches the synthetic academic schema."""
+    cols = {str(c).replace("\ufeff", "").strip() for c in df.columns}
+    hits = sum(c in cols for c in SYNTHETIC_DETECTION_COLS)
+    has_key_academic = any(
+        c in cols for c in SYNTHETIC_SUBJECT_COLS + ["Current_Semester_GPA", "Previous_Semester_GPA"]
+    )
+    has_key_attendance_or_risk = any(
+        c in cols for c in ["Attendance_Percentage", "Classes_Attended", "Dropout_Risk", "Performance_Category"]
+    )
+    return hits >= 5 and has_key_academic and has_key_attendance_or_risk
+
+
 def detect_dataset_type(df: pd.DataFrame):
+    if is_synthetic_dataset(df):
+        return "synthetic"
     mtech_hits = sum(c in df.columns for c in MTECH_FEATURE_COLS)
     xapi_hits = sum(c in df.columns for c in XAPI_NUMERIC_COLS + list(XAPI_BINARY_MAP.keys()))
 
@@ -105,14 +170,38 @@ def detect_dataset_type(df: pd.DataFrame):
     return None
 
 
+def map_binary_series(series: pd.Series, mapping: dict) -> pd.Series:
+    if series is None:
+        return pd.Series(dtype=float)
+    lower_map = {str(k).strip().lower(): float(v) for k, v in mapping.items()}
+
+    def _convert(val):
+        if pd.isna(val):
+            return np.nan
+        if isinstance(val, (int, float, np.number)) and not isinstance(val, bool):
+            fval = float(val)
+            return fval if np.isfinite(fval) else np.nan
+        s = str(val).strip().lower()
+        if s in lower_map:
+            return lower_map[s]
+        try:
+            fval = float(s)
+            return fval if np.isfinite(fval) else np.nan
+        except ValueError:
+            return np.nan
+
+    return series.map(_convert)
+
+
 def validate_numeric_features(df: pd.DataFrame, feature_cols):
     df = df.copy()
     invalid_counts = {}
     for col in feature_cols:
         if col not in df.columns:
             continue
-        before = df[col].isna().sum()
+        before = int(df[col].isna().sum())
         converted = pd.to_numeric(df[col], errors="coerce")
+        converted = converted.where(np.isfinite(converted), np.nan)
         invalid = int(converted.isna().sum() - before)
         if invalid > 0:
             invalid_counts[col] = invalid
@@ -123,6 +212,8 @@ def validate_numeric_features(df: pd.DataFrame, feature_cols):
 def detect_iqr_outliers(df: pd.DataFrame, feature_cols):
     result = {}
     for col in feature_cols:
+        if col not in df.columns:
+            continue
         s = pd.to_numeric(df[col], errors="coerce").dropna()
         if len(s) < 4:
             continue
@@ -139,23 +230,30 @@ def detect_iqr_outliers(df: pd.DataFrame, feature_cols):
 
 
 def remove_duplicates(df: pd.DataFrame, subset=None):
-    """Drop exact duplicate rows (keeps the first occurrence).
-
-    Returns (clean_df, n_removed). Index is reset so row positions stay aligned.
-    """
     before = len(df)
     out = df.drop_duplicates(subset=subset, keep="first").reset_index(drop=True)
     return out, before - len(out)
 
 
 def _standard_numeric_pipeline(df: pd.DataFrame, available_cols, scaling: str = "standard"):
+    df = df.copy().reset_index(drop=True)
     df, invalid_counts = validate_numeric_features(df, available_cols)
     outliers = detect_iqr_outliers(df, available_cols)
 
     clipping_bounds = {}
     for col in available_cols:
-        lo = float(df[col].quantile(0.01))
-        hi = float(df[col].quantile(0.99))
+        s = df[col].dropna()
+        if len(s) > 0:
+            lo = float(s.quantile(0.01))
+            hi = float(s.quantile(0.99))
+            if not np.isfinite(lo):
+                lo = float(s.min())
+            if not np.isfinite(hi):
+                hi = float(s.max())
+            if lo > hi:
+                lo, hi = hi, lo
+        else:
+            lo, hi = 0.0, 0.0
         clipping_bounds[col] = (lo, hi)
         df[col] = df[col].clip(lower=lo, upper=hi)
 
@@ -167,21 +265,37 @@ def _standard_numeric_pipeline(df: pd.DataFrame, available_cols, scaling: str = 
         raise ValueError(f"scaling must be one of {list(SCALERS)}, got {scaling!r}.")
     scaler = SCALERS[scaling]()
     X_scaled = scaler.fit_transform(X_imputed)
+    X_scaled = np.nan_to_num(X_scaled, nan=0.0, posinf=0.0, neginf=0.0)
 
-    pca = PCA(n_components=2, random_state=RANDOM_STATE)
-    X_pca = pca.fit_transform(X_scaled)
-    df["pca_x"] = X_pca[:, 0]
-    df["pca_y"] = X_pca[:, 1]
+    n_samples, n_feats = X_scaled.shape
+    n_comp = min(2, n_samples, n_feats)
+    if n_comp >= 2:
+        pca = PCA(n_components=2, random_state=RANDOM_STATE)
+        X_pca = pca.fit_transform(X_scaled)
+        df["pca_x"] = X_pca[:, 0]
+        df["pca_y"] = X_pca[:, 1]
+        pca_var = pca.explained_variance_ratio_
+    elif n_comp == 1:
+        pca = PCA(n_components=1, random_state=RANDOM_STATE)
+        X_pca = pca.fit_transform(X_scaled)
+        df["pca_x"] = X_pca[:, 0]
+        df["pca_y"] = 0.0
+        pca_var = np.array([float(pca.explained_variance_ratio_[0]), 0.0])
+    else:
+        pca = None
+        df["pca_x"] = 0.0
+        df["pca_y"] = 0.0
+        pca_var = np.array([0.0, 0.0])
 
     return {
         "df": df,
         "X_scaled": X_scaled,
-        "available_cols": available_cols,
+        "available_cols": list(available_cols),
         "imputer": imputer,
         "scaler": scaler,
         "scaling": scaling,
         "pca": pca,
-        "pca_variance": pca.explained_variance_ratio_,
+        "pca_variance": pca_var,
         "invalid_counts": invalid_counts,
         "outliers": outliers,
         "clipping_bounds": clipping_bounds,
@@ -195,7 +309,9 @@ def _prep_mtech(df: pd.DataFrame, scaling: str = "standard") -> dict:
 
     result = _standard_numeric_pipeline(df, available_cols, scaling)
     out_df = result["df"]
-    out_df["primary_score"] = out_df["AVG"] if "AVG" in out_df.columns else out_df[available_cols].mean(axis=1)
+    out_df["primary_score"] = (
+        out_df["AVG"] if "AVG" in out_df.columns else out_df[available_cols].mean(axis=1)
+    )
 
     result["dataset_type"] = "mtech"
     result["quiz_cols"] = [c for c in QUIZ_COLS if c in out_df.columns]
@@ -203,13 +319,13 @@ def _prep_mtech(df: pd.DataFrame, scaling: str = "standard") -> dict:
 
 
 def _prep_xapi(df: pd.DataFrame, scaling: str = "standard") -> dict:
-    df = df.copy()
+    df = df.copy().reset_index(drop=True)
     if "Class" in df.columns:
         df["actual_class"] = df["Class"].map({"H": "High", "M": "Medium", "L": "Low"})
 
     for col, mapping in XAPI_BINARY_MAP.items():
         if col in df.columns:
-            df[col] = df[col].map(mapping)
+            df[col] = map_binary_series(df[col], mapping)
 
     available_cols = [c for c in XAPI_FEATURE_COLS if c in df.columns]
     if not available_cols:
@@ -218,32 +334,146 @@ def _prep_xapi(df: pd.DataFrame, scaling: str = "standard") -> dict:
     result = _standard_numeric_pipeline(df, available_cols, scaling)
     out_df = result["df"]
     numeric_present = [c for c in XAPI_NUMERIC_COLS if c in out_df.columns]
-    out_df["primary_score"] = out_df[numeric_present].mean(axis=1) if numeric_present else out_df[available_cols].mean(axis=1)
+    out_df["primary_score"] = (
+        out_df[numeric_present].mean(axis=1) if numeric_present else out_df[available_cols].mean(axis=1)
+    )
 
     result["dataset_type"] = "xapi"
     result["quiz_cols"] = []
     return result
 
 
+def verify_attendance_series(df: pd.DataFrame) -> dict:
+    """Verify Attendance_Percentage using Classes_Attended / Total_Classes * 100 safely."""
+    n = len(df)
+    att_reported = (
+        pd.to_numeric(df["Attendance_Percentage"], errors="coerce")
+        if "Attendance_Percentage" in df.columns
+        else pd.Series(np.nan, index=df.index, dtype=float)
+    )
+    attended = (
+        pd.to_numeric(df["Classes_Attended"], errors="coerce")
+        if "Classes_Attended" in df.columns
+        else pd.Series(np.nan, index=df.index, dtype=float)
+    )
+    total = (
+        pd.to_numeric(df["Total_Classes"], errors="coerce")
+        if "Total_Classes" in df.columns
+        else pd.Series(np.nan, index=df.index, dtype=float)
+    )
+
+    valid_ratio_mask = attended.notna() & total.notna() & (total > 0) & (attended >= 0)
+    computed_pct = pd.Series(np.nan, index=df.index, dtype=float)
+    computed_pct.loc[valid_ratio_mask] = (
+        attended.loc[valid_ratio_mask] / total.loc[valid_ratio_mask]
+    ) * 100.0
+
+    invalid_class_counts = int(
+        (
+            (attended.notna() & (attended < 0))
+            | (total.notna() & (total <= 0))
+            | (attended.notna() & total.notna() & (total > 0) & (attended > total))
+        ).sum()
+    )
+
+    discrepancy_mask = att_reported.notna() & computed_pct.notna() & ((att_reported - computed_pct).abs() > 0.5)
+    n_discrepancies = int(discrepancy_mask.sum())
+
+    verified = att_reported.where(np.isfinite(att_reported), computed_pct)
+    filled_from_counts = int((att_reported.isna() & computed_pct.notna()).sum())
+
+    return {
+        "verified_attendance": verified,
+        "computed_attendance": computed_pct,
+        "reported_attendance": att_reported,
+        "filled_from_counts": filled_from_counts,
+        "n_discrepancies": n_discrepancies,
+        "invalid_class_counts": invalid_class_counts,
+        "n_rows": n,
+    }
+
+
+def _prep_synthetic(df: pd.DataFrame, scaling: str = "standard") -> dict:
+    df = df.copy().reset_index(drop=True)
+
+    raw_dropout = (
+        df["Dropout_Risk"].astype(str).str.strip().replace({"nan": np.nan, "None": np.nan, "": np.nan})
+        if "Dropout_Risk" in df.columns
+        else pd.Series(np.nan, index=df.index, dtype=object)
+    )
+    raw_perf_cat = (
+        df["Performance_Category"].astype(str).str.strip().replace({"nan": np.nan, "None": np.nan, "": np.nan})
+        if "Performance_Category" in df.columns
+        else pd.Series(np.nan, index=df.index, dtype=object)
+    )
+
+    att_info = verify_attendance_series(df)
+    df["Verified_Attendance_Percentage"] = att_info["verified_attendance"]
+    df["Computed_Attendance_Percentage"] = att_info["computed_attendance"]
+    if "Attendance_Percentage" in df.columns:
+        df["Attendance_Percentage"] = att_info["verified_attendance"]
+    elif att_info["verified_attendance"].notna().any():
+        df["Attendance_Percentage"] = att_info["verified_attendance"]
+
+    for col, mapping in SYNTHETIC_BINARY_MAP.items():
+        if col in df.columns:
+            df[col] = map_binary_series(df[col], mapping)
+
+    cluster_cols = [
+        c for c in SYNTHETIC_FEATURE_COLS
+        if c in df.columns and c not in SYNTHETIC_EXCLUDED_CLUSTER_COLS
+    ]
+    if not cluster_cols:
+        raise ValueError("No valid numeric/binary analytical columns found for synthetic dataset.")
+
+    result = _standard_numeric_pipeline(df, cluster_cols, scaling)
+    out_df = result["df"]
+
+    subj_present = [c for c in SYNTHETIC_SUBJECT_COLS if c in out_df.columns]
+    fallback_acad = [
+        c for c in ["Midterm_Average", "Final_Exam_Average", "Quiz_Average", "Assignment_Average"]
+        if c in out_df.columns
+    ]
+    if subj_present:
+        out_df["primary_score"] = out_df[subj_present].mean(axis=1)
+    elif fallback_acad:
+        out_df["primary_score"] = out_df[fallback_acad].mean(axis=1)
+    else:
+        out_df["primary_score"] = out_df[cluster_cols].mean(axis=1)
+
+    if "Midterm_Average" in out_df.columns and "Final_Exam_Average" in out_df.columns:
+        out_df["Exam_Gap_Final_Minus_Midterm"] = out_df["Final_Exam_Average"] - out_df["Midterm_Average"]
+    if "Previous_Semester_GPA" in out_df.columns and "Current_Semester_GPA" in out_df.columns:
+        out_df["GPA_Change"] = out_df["Current_Semester_GPA"] - out_df["Previous_Semester_GPA"]
+
+    out_df["Actual_Dropout_Risk"] = raw_dropout
+    out_df["Actual_Performance_Category"] = raw_perf_cat
+
+    result["dataset_type"] = "synthetic"
+    result["quiz_cols"] = []
+    result["attendance_audit"] = att_info
+    return result
+
+
 def preprocess(df_raw: pd.DataFrame, dataset_type: str = None,
                scaling: str = "standard", drop_duplicates: bool = False) -> dict:
-    """Clean, scale and PCA the data.
-
-    scaling          : "standard" (default, unchanged behaviour) or "minmax".
-    drop_duplicates  : False by default so existing callers keep row alignment
-                       with the uploaded file. When True, exact duplicate rows
-                       are removed first and the count is returned in
-                       result["n_duplicates_removed"].
-    """
-    df = clean_columns(df_raw)
+    df = clean_columns(df_raw).reset_index(drop=True)
     n_dup = 0
     if drop_duplicates:
         df, n_dup = remove_duplicates(df)
     dtype = dataset_type or detect_dataset_type(df)
     if dtype is None:
-        raise ValueError("This file doesn't match either supported dataset schema.")
+        raise ValueError("This file doesn't match any supported dataset schema.")
 
-    result = _prep_mtech(df, scaling) if dtype == "mtech" else _prep_xapi(df, scaling)
+    if dtype == "synthetic":
+        result = _prep_synthetic(df, scaling)
+    elif dtype == "mtech":
+        result = _prep_mtech(df, scaling)
+    elif dtype == "xapi":
+        result = _prep_xapi(df, scaling)
+    else:
+        raise ValueError(f"Unsupported dataset_type: {dtype!r}")
+
     result["n_duplicates_removed"] = n_dup
     id_col = get_id_column(result["df"])
     if id_col is None:
@@ -274,23 +504,12 @@ def evaluate_k_values(X_scaled, k_values=range(2, 7)) -> pd.DataFrame:
 
 
 def suggest_k(k_table: pd.DataFrame) -> dict:
-    """Summarise which K each criterion prefers, and a majority-vote suggestion.
-
-    Silhouette and Calinski-Harabasz: higher is better. Davies-Bouldin: lower is
-    better. The elbow (inertia) is found as the point farthest from the straight
-    line joining the first and last K. Returns {"per_metric": {...}, "suggested_k": int,
-    "agreement": "n of 4 criteria", "note": str}. This is a guide, not a verdict:
-    when criteria disagree the note says so and the choice should be justified
-    with the data and the use case.
-    """
     if k_table.empty:
         raise ValueError("k_table is empty.")
     ks = k_table["K"].to_numpy(dtype=float)
     inertia = k_table["Inertia"].to_numpy(dtype=float)
 
     if len(ks) >= 3:
-        # distance of each point from the line joining the first and last point,
-        # after rescaling both axes to 0-1 so the result does not depend on units
         x = (ks - ks[0]) / (ks[-1] - ks[0])
         span = inertia[0] - inertia[-1]
         y = (inertia - inertia[-1]) / span if span else np.zeros_like(inertia)
@@ -312,27 +531,25 @@ def suggest_k(k_table: pd.DataFrame) -> dict:
     n_top = int(votes.iloc[0])
     leaders = [int(k) for k in votes.index[votes == n_top]]
     tied = len(leaders) > 1
-    # tie-break: the leader the Silhouette score likes best, else the smallest K
     sil = k_table.set_index("K")["Silhouette"]
     top = max(leaders, key=lambda k: (sil.get(k, -1), -k)) if tied else leaders[0]
-    note = (f"{n_top} of {len(per_metric)} criteria prefer K={top}."
-            + (" The criteria are split, so treat K as a judgement call." if n_top < 3 or tied else ""))
-    return {"per_metric": per_metric, "suggested_k": top,
-            "agreement": f"{n_top} of {len(per_metric)}", "note": note}
+    note = (
+        f"{n_top} of {len(per_metric)} criteria prefer K={top}."
+        + (" The criteria are split, so treat K as a judgement call." if n_top < 3 or tied else "")
+    )
+    return {
+        "per_metric": per_metric,
+        "suggested_k": top,
+        "agreement": f"{n_top} of {len(per_metric)}",
+        "note": note,
+    }
 
 
 def compare_scalers(df_raw: pd.DataFrame, n_clusters: int = N_CLUSTERS, dataset_type: str = None) -> pd.DataFrame:
-    """Run the full pipeline once per scaler and compare cluster quality.
-
-    Metrics are computed in each scaler's own space, so compare Silhouette/CH/DBI
-    as indicators, and use ARI between the two label sets to see how much the
-    clustering itself changes.
-    """
     rows, labels = [], {}
     for name in SCALERS:
         prep = preprocess(df_raw, dataset_type, scaling=name)
         df, _, m = run_kmeans(prep, n_clusters)
-        X = prep["X_scaled"]
         labels[name] = df["kmeans_label"].to_numpy()
         rows.append({
             "Scaler": name,
@@ -389,7 +606,7 @@ def run_kmeans(prep: dict, n_clusters=N_CLUSTERS):
     if n_clusters < 2:
         raise ValueError("n_clusters must be at least 2.")
 
-    df = prep["df"].copy()
+    df = prep["df"].copy().reset_index(drop=True)
     X_scaled = prep["X_scaled"]
     feature_cols = prep["available_cols"]
 
@@ -400,7 +617,9 @@ def run_kmeans(prep: dict, n_clusters=N_CLUSTERS):
     model = KMeans(n_clusters=n_clusters, random_state=RANDOM_STATE, n_init=20)
     df["kmeans_label"] = model.fit_predict(X_scaled)
 
-    df, cluster_scores = assign_risk_tiers(df, label_col="kmeans_label", output_col="cluster", feature_cols=feature_cols)
+    df, cluster_scores = assign_risk_tiers(
+        df, label_col="kmeans_label", output_col="cluster", feature_cols=feature_cols
+    )
     df["risk_level"] = df["cluster"].map(RISK_LEVEL)
 
     metrics = {
@@ -413,8 +632,14 @@ def run_kmeans(prep: dict, n_clusters=N_CLUSTERS):
     }
 
     if "actual_class" in df.columns:
-        metrics["ari_vs_actual_class"] = float(adjusted_rand_score(df["actual_class"], df["kmeans_label"]))
-        metrics["nmi_vs_actual_class"] = float(normalized_mutual_info_score(df["actual_class"], df["kmeans_label"]))
+        valid = df["actual_class"].notna()
+        if valid.sum() >= 2:
+            metrics["ari_vs_actual_class"] = float(
+                adjusted_rand_score(df.loc[valid, "actual_class"], df.loc[valid, "kmeans_label"])
+            )
+            metrics["nmi_vs_actual_class"] = float(
+                normalized_mutual_info_score(df.loc[valid, "actual_class"], df.loc[valid, "kmeans_label"])
+            )
 
     return df, model, metrics
 

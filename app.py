@@ -1,11 +1,9 @@
 """
 EduLens - Student Performance & Dropout Analytics Dashboard (Streamlit frontend).
 
-The backend (pipeline.py) is used unchanged. Everything shown here is computed
-from the uploaded file and the pipeline's own outputs.
-
-Sign-in uses accounts defined in .streamlit/secrets.toml (see SETUP.md);
-passwords are stored only as salted PBKDF2-SHA256 hashes.
+Supports synthetic academic/behavioral datasets (synthetic_dashboard.py),
+UCI student dropout/success datasets (uci_dashboard.py / outcome_model.py),
+and MTech / xAPI datasets via pipeline.py.
 """
 
 import hashlib
@@ -26,69 +24,66 @@ from pandas.io.formats.style import Styler
 from pipeline import (
     MTECH_FEATURE_COLS,
     N_CLUSTERS,
-    QUIZ_COLS,
+    SYNTHETIC_BINARY_MAP,
+    SYNTHETIC_FEATURE_COLS,
     XAPI_BINARY_MAP,
     XAPI_FEATURE_COLS,
     XAPI_NUMERIC_COLS,
     add_derived_grade,
     clean_columns,
     detect_dataset_type,
-    evaluate_k_values,
+    map_binary_series,
     preprocess,
     run_kmeans,
     tier_names,
 )
-from analysis import relabel_importance, run_dashboard_analysis
+import synthetic_dashboard as S
+import uci_dashboard as U
 
 warnings.filterwarnings("ignore")
 
 # ----------------------------------------------------------------------------
-# Constants (Academic Minimal: navy, warm ivory, sage green)
+# Constants
 # ----------------------------------------------------------------------------
 PRODUCT_NAME = "EduLens"
 PRODUCT_TAG = "Student Performance & Dropout Analytics"
 
 NAVY, NAVY2, NAVY_D, MUTED = "#23364D", "#33415C", "#18283B", "#6B7280"
-SAGE, SAGE_D, AMBER, TERRA = "#829783", "#829783", "#C8A24E", "#B65A4B"
-LINE = "#E5E5DF"
+SAGE, SAGE_D, AMBER, TERRA = "#1FA463", "#146C43", "#C4831A", "#E03E52"
+LINE = "#E9E5F7"
 
-TIERS = tier_names(N_CLUSTERS)      # K=2: High-Performing, At-Risk; K>=3 adds Moderate
-NOT_AT_RISK_TIER = "Moderate" if "Moderate" in TIERS else "High-Performing"
-MODERATE_NOTE = ", and the remaining one Moderate" if "Moderate" in TIERS else ""
+TIERS = tier_names(N_CLUSTERS)
 TIER_COLORS = {"High-Performing": SAGE, "Moderate": AMBER, "At-Risk": TERRA}
 GRADES = ["O", "A", "B", "F"]
 GRADE_COLORS = {"O": NAVY, "A": SAGE, "B": AMBER, "F": TERRA, "Unknown": "#A8A29A"}
 HEAT = [[0, "#F7F6F0"], [0.5, "#B9C7B9"], [1, "#23364D"]]
-GRADE_RULE = "O: score 75 or above · A: 60 to under 75 · B: 50 to under 60 · F: under 50"
 
-MIN_RECORDS = 4          # K-Means needs more students than clusters (K = 2 here)
+MIN_RECORDS = 4
 RECOMMENDED_RECORDS = 30
 RECORD_RULE = (
     f"Minimum {MIN_RECORDS} student records (K-Means with K = {N_CLUSTERS} needs more than "
     f"{N_CLUSTERS}); {RECOMMENDED_RECORDS} or more recommended for stable groups."
 )
 
-# Analysis pages shown as the horizontal navigation bar (upload lives in the sidebar).
-PAGES = [
-    ("Data Validation", "File checks, preview and processing details."),
-    ("Class Overview", "Quick summary of the class."),
-    ("Performance", "Grades, scores and engagement indicators."),
-    ("At-Risk Students", "Identify students needing attention."),
-    ("Cluster Analysis", "Understand how students were grouped."),
-    ("Model Evaluation", "Review clustering quality."),
-    ("Correlation Analysis", "See how indicators relate to each other."),
-    ("Classifier Comparison", "Compare models that learn the groups."),
-    ("Explainability", "See which indicators define the groups."),
-    ("Indicator Summary", "Compare indicators across groups."),
-    ("Student Details", "View one student's profile."),
-    ("Export Reports", "Download results as CSV."),
-]
-PAGE_NAMES = [p for p, _ in PAGES]
-DEFAULT_PAGE = PAGE_NAMES[0]
+PAGE_NAMES = ["Class Overview", "Student Directory", "At-Risk Students", "Student Profile"]
+DEFAULT_PAGE = "Class Overview"
 
-# Role-based permissions (enforced in the router and on the Export page).
-# Both roles see every analysis page; they differ in which files they may download.
 ROLES = {
+    "Admin": {
+        "pages": ["Class Overview", "Student Directory", "At-Risk Students", "Student Profile", "Academic & Risk Lab"],
+        "exports": {"results", "intervention", "summary", "lab"},
+        "blurb": "Full access across all views and CSV exports.",
+    },
+    "Faculty": {
+        "pages": ["Class Overview", "Student Directory", "At-Risk Students", "Student Profile", "Academic & Risk Lab"],
+        "exports": {"results", "intervention", "summary", "lab"},
+        "blurb": "Access to cohort analytics, student profiles, risk lists, and lab diagnostics.",
+    },
+    "Student": {
+        "pages": ["Class Overview", "Student Profile"],
+        "exports": set(),
+        "blurb": "View cohort overview and student profile details.",
+    },
     "Faculty Member": {
         "pages": PAGE_NAMES,
         "exports": {"results", "intervention", "summary"},
@@ -102,28 +97,52 @@ ROLES = {
 }
 
 DISPLAY = {
-    "10th Score(%)": "10th score (%)", "12th Score(%)": "12th score (%)", "CGPA(%)": "CGPA (%)",
-    "AVG": "AVG (quiz average)", "QUIZ Attempt": "Quiz attempts", "Attendance": "Attendance",
-    "Aim/Objective": "Aim/Objective", "Prior Knowledge of subject": "Prior knowledge",
-    "Resource Visited": "Resources visited", "No. of Replies Posted": "Forum replies posted",
-    "No. of views on forum": "Forum views", "raisedhands": "Raised hands",
-    "VisITedResources": "Resources visited", "AnnouncementsView": "Announcements viewed",
-    "Discussion": "Discussion posts", "StudentAbsenceDays": "Absence over 7 days (1 = yes)",
+    "10th Score(%)": "10th score (%)",
+    "12th Score(%)": "12th score (%)",
+    "CGPA(%)": "CGPA (%)",
+    "AVG": "AVG (quiz average)",
+    "QUIZ Attempt": "Quiz attempts",
+    "Attendance": "Attendance",
+    "Aim/Objective": "Aim/Objective",
+    "Prior Knowledge of subject": "Prior knowledge",
+    "Resource Visited": "Resources visited",
+    "No. of Replies Posted": "Forum replies posted",
+    "No. of views on forum": "Forum views",
+    "raisedhands": "Raised hands",
+    "VisITedResources": "Resources visited",
+    "AnnouncementsView": "Announcements viewed",
+    "Discussion": "Discussion posts",
+    "StudentAbsenceDays": "Absence over 7 days (1 = yes)",
     "ParentAnsweringSurvey": "Parent answered survey (1 = yes)",
     "ParentschoolSatisfaction": "Parent satisfied (1 = yes)",
 }
 
 SCHEMAS = {
+    "uci": {"name": "UCI student dropout & academic success"},
+    "synthetic": {
+        "name": "Synthetic academic & behavioral dataset",
+        "features": SYNTHETIC_FEATURE_COLS,
+        "numeric": SYNTHETIC_FEATURE_COLS,
+        "key": ["Attendance_Percentage", "Current_Semester_GPA"],
+        "table": ["Student_ID", "Course", "Semester", "Current_Semester_GPA", "Attendance_Percentage", "Dropout_Risk"],
+        "low_concern": ["Attendance_Percentage", "Current_Semester_GPA", "Assignment_Completion_Percentage"],
+        "high_concern": ["Previous_Backlogs"],
+    },
     "mtech": {
         "name": "Academic records (MTech)",
         "features": MTECH_FEATURE_COLS,
         "numeric": MTECH_FEATURE_COLS,
         "key": ["Attendance", "QUIZ Attempt"],
         "table": ["Attendance", "QUIZ Attempt", "CGPA(%)", "Resource Visited", "No. of views on forum"],
-        "low_concern": ["Attendance", "QUIZ Attempt", "CGPA(%)", "Resource Visited",
-                        "No. of views on forum", "No. of Replies Posted"],
+        "low_concern": [
+            "Attendance",
+            "QUIZ Attempt",
+            "CGPA(%)",
+            "Resource Visited",
+            "No. of views on forum",
+            "No. of Replies Posted",
+        ],
         "high_concern": [],
-        "score_note": "Derived score = the AVG column when present, otherwise the mean of all available indicators.",
     },
     "xapi": {
         "name": "Classroom engagement (xAPI)",
@@ -133,143 +152,281 @@ SCHEMAS = {
         "table": ["raisedhands", "VisITedResources", "AnnouncementsView", "Discussion", "StudentAbsenceDays"],
         "low_concern": ["raisedhands", "VisITedResources", "AnnouncementsView", "Discussion"],
         "high_concern": ["StudentAbsenceDays"],
-        "score_note": "Derived score = the mean of the four engagement counts (raised hands, resources visited, "
-                      "announcements viewed, discussion).",
     },
 }
 
-CONSIDERATIONS = {
-    "Attendance": "Check in about attendance and any barriers to attending.",
-    "QUIZ Attempt": "Review whether quizzes were missed or blocked and whether the student can still attempt them.",
-    "CGPA(%)": "Review prior academic standing; academic advising may be worth offering.",
-    "StudentAbsenceDays": "Review the absence record and the reasons behind it.",
-    "_engagement": "Low use of course activity; a personal check-in or pointers to course material may help.",
-}
-
 
 # ----------------------------------------------------------------------------
-# Styling
+# Styling (Purple & Lavender Reference UI)
 # ----------------------------------------------------------------------------
 CSS = """
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Source+Serif+4:wght@600;700&display=swap');
-:root{--navy:#23364D;--navy-d:#18283B;--ivory:#F7F6F0;--card:#FFFFFF;--line:#E5E5DF;--sage:#829783;--sage-l:#E8EEE7;--text:#293444;--muted:#6B7280;--amber:#C8A24E;--terra:#B65A4B;}
-html,body,.stApp,[data-testid="stAppViewContainer"]{background:var(--ivory);}
-.stApp,.stApp p,.stApp label,.stApp input,.stApp textarea,.stApp button,.stApp li,.stApp td,.stApp th{font-family:Inter,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;}
-.stApp{color:var(--text);line-height:1.55;}
-.ph-title,.brand-name,.login-title,.login-form-title,.kpi-value{font-family:"Source Serif 4",Georgia,"Times New Roman",serif;}
-#MainMenu,footer,[data-testid="stToolbar"],[data-testid="stDecoration"]{display:none !important;}
-header[data-testid="stHeader"]{background:transparent;height:2.5rem;}
-.main .block-container,[data-testid="stMainBlockContainer"]{max-width:1400px;padding:3.2rem 1.5rem 2rem;}
-[data-testid="stVerticalBlock"]{gap:.75rem;}
-.stApp label p,[data-testid="stWidgetLabel"] p{font-size:.84rem;font-weight:600;color:var(--text);line-height:1.4;}
-[data-testid="stWidgetLabel"]{margin-bottom:.15rem;}
-[data-testid="stCaptionContainer"],[data-testid="stCaptionContainer"] p{font-size:.82rem;line-height:1.55;color:#566070 !important;opacity:1 !important;}
-[data-baseweb="tag"]{max-width:100% !important;}
-[data-baseweb="tag"] span{font-size:.8rem;}
-[data-testid="stMarkdownContainer"] p,[data-testid="stMarkdownContainer"] li{line-height:1.6;}
-/* Streamlit gives markdown blocks a -1rem bottom margin that makes custom HTML blocks overlap the next element; neutralise it */
-[data-testid="stMarkdownContainer"]{margin-bottom:0 !important;}
-[data-testid="stMarkdownContainer"] > *:last-child{margin-bottom:0 !important;}
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+:root{
+ --purple:#5B41C4;--purple-mid:#46329B;--purple-dark:#2A1B63;--purple-light:#EEEAFE;
+ --bg:#F6F5FC;--card:#FFFFFF;--line:#E9E5F7;--text:#1E183D;--muted:#726C8C;
+ --green:#1FA463;--green-bg:#DCF5E8;--green-fg:#146C43;
+ --red:#E03E52;--red-bg:#FFE2E6;--red-fg:#A61B2B;
+ --amber:#C4831A;--amber-bg:#FFF1D0;--amber-fg:#7C5208;
+}
+html,body,.stApp,[data-testid="stAppViewContainer"]{background:var(--bg);}
+.stApp,.stApp p,.stApp label,.stApp input,.stApp textarea,.stApp button,.stApp li,.stApp td,.stApp th{
+ font-family:Inter,"Segoe UI",Arial,sans-serif;color:var(--text);}
+.stApp{line-height:1.5;}
+#MainMenu,footer,[data-testid="stToolbar"],[data-testid="stDecoration"]{display:none!important;}
+header[data-testid="stHeader"]{background:transparent;height:1.4rem;}
+.main .block-container,[data-testid="stMainBlockContainer"]{max-width:1460px;padding:1.1rem 1.8rem 2.1rem;}
+[data-testid="stVerticalBlock"]{gap:.72rem;}
+[data-testid="stMarkdownContainer"]{margin-bottom:0!important;}
+[data-testid="stMarkdownContainer"]>*:last-child{margin-bottom:0!important;}
+.stApp label p,[data-testid="stWidgetLabel"] p{font-size:.82rem;font-weight:700;color:#271D4E;}
+[data-testid="stCaptionContainer"],[data-testid="stCaptionContainer"] p{font-size:.78rem;color:var(--muted)!important;opacity:1!important;}
 
-/* page header */
-.ph{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-end;gap:.3rem 1.5rem;margin:.1rem 0 0;}
-.ph-title{font-size:1.6rem;font-weight:700;color:var(--navy);line-height:1.25;}
-.ph-sub{font-size:.9rem;color:var(--muted);margin-top:.15rem;line-height:1.5;}
-.ph-meta{font-size:.78rem;color:var(--muted);text-align:right;line-height:1.4;}
+/* Top page header */
+.ph{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:.5rem 1rem;margin:.05rem 0 .45rem;}
+.ph-title{font-size:1.95rem;font-weight:800;color:#19113D;line-height:1.15;letter-spacing:-.03em;}
+.ph-sub{font-size:.9rem;color:#5D5878;margin-top:.2rem;}
+.ph-file-pill{
+ display:inline-flex;align-items:center;gap:.45rem;
+ font-size:.82rem;font-weight:650;color:#2A1B63;
+ background:#FFFFFF;border:1px solid var(--line);border-radius:11px;
+ padding:.45rem .85rem;box-shadow:0 4px 12px rgba(70,50,155,.05);
+}
 
-/* top navigation bar: one native button per page; wraps onto a second row on narrow screens so no page is ever hidden */
-.st-key-navbar{border-bottom:1px solid var(--line);padding-bottom:.55rem;}
-.st-key-navbar [data-testid="stHorizontalBlock"]{flex-wrap:wrap !important;gap:.4rem .35rem !important;}
-.st-key-navbar [data-testid="stColumn"],.st-key-navbar [data-testid="column"]{flex:0 0 auto !important;width:auto !important;min-width:0 !important;}
-.st-key-navbar button{white-space:nowrap;min-height:2.2rem;padding:.3rem .7rem;font-weight:600;border-radius:8px;}
-.st-key-navbar button p{font-size:.82rem;white-space:nowrap;}
-.st-key-navbar button[kind="secondary"],.st-key-navbar [data-testid="stBaseButton-secondary"]{background:var(--card);border:1px solid var(--line);color:var(--text);}
-.st-key-navbar button[kind="secondary"]:hover,.st-key-navbar [data-testid="stBaseButton-secondary"]:hover{background:var(--sage-l);border-color:var(--sage);color:var(--navy);}
-.st-key-navbar button[kind="primary"],.st-key-navbar [data-testid="stBaseButton-primary"]{background:var(--navy);border:1px solid var(--navy);color:#fff;}
-.st-key-navbar button[kind="primary"] p,.st-key-navbar [data-testid="stBaseButton-primary"] p{color:#fff;}
+/* Sidebar */
+[data-testid="stSidebar"]{
+ background:linear-gradient(180deg,#26175D 0%,#3B268E 52%,#563CC2 100%)!important;
+ border-right:0;min-width:252px!important;max-width:252px!important;
+}
+[data-testid="stSidebar"] *{color:#F7F5FF;}
+[data-testid="stSidebarUserContent"]{padding:.95rem .85rem 1.15rem!important;}
+[data-testid="stSidebar"] [data-testid="stVerticalBlock"]{gap:.46rem;}
+.brand2{text-align:center;padding:.15rem .15rem .8rem;border-bottom:1px solid rgba(255,255,255,.16);margin-bottom:.2rem;}
+.brand2-ic{font-size:2.05rem;line-height:1.1;}
+.brand2-n{font-size:1.65rem;font-weight:800;color:#fff;letter-spacing:-.02em;margin-top:.08rem;}
+.brand2-t{font-size:.76rem;color:#E2DCFF;line-height:1.35;margin-top:.2rem;}
+.side-nav-label{font-size:.72rem;font-weight:700;letter-spacing:.04em;color:#E2DCFF;margin:.2rem 0 .05rem;}
+.side-sep{height:1px;background:rgba(255,255,255,.16);margin:.38rem 0 .18rem;}
 
-/* KPI cards */
-.kpi-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:.7rem;}
-.kpi{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.7rem .9rem;position:relative;overflow:hidden;}
-.kpi::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--accent,var(--sage));}
-.kpi-label{font-size:.7rem;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);line-height:1.3;}
-.kpi-value{font-size:1.5rem;font-weight:700;color:var(--navy);line-height:1.2;margin-top:.2rem;overflow-wrap:anywhere;}
-.kpi-sub{font-size:.76rem;color:var(--muted);margin-top:.15rem;line-height:1.4;}
+[data-testid="stSidebar"] .stButton>button{
+ width:100%;min-height:2.42rem;border-radius:10px;border:1px solid transparent;
+ background:transparent;color:#EFEBFF;font-weight:600;text-align:left;padding:.45rem .72rem;
+ box-shadow:none;white-space:nowrap;
+}
+[data-testid="stSidebar"] .stButton>button:hover{
+ background:rgba(255,255,255,.12);border-color:rgba(255,255,255,.16);color:#fff;
+}
+[data-testid="stSidebar"] .stButton>button[kind="primary"]{
+ background:#7655E3;border-color:rgba(255,255,255,.22);color:#fff;
+}
+[data-testid="stSidebar"] .stButton>button[kind="primary"] p{color:#fff;font-weight:700;}
+[data-testid="stSidebar"] .stButton>button p{color:inherit;font-size:.86rem;white-space:nowrap;}
 
-/* callouts and cards */
-.callout{border-radius:8px;padding:.7rem .95rem;font-size:.88rem;line-height:1.6;border:1px solid;}
-.callout ul{margin:.3rem 0 0 1.1rem;padding:0;}
-.callout.info,.callout.ok{background:var(--sage-l);border-color:#CBD7CA;color:#2F4A37;}
-.callout.warn{background:#F8F1DC;border-color:#E8D9A8;color:#6B4E12;}
-.callout.err{background:#F7E6E3;border-color:#E3BBB4;color:#7A2F26;}
-.callout.note{background:#EFEFE8;border-color:var(--line);color:#3F4A5E;}
-.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.8rem 1rem;}
-.card h4{margin:0 0 .3rem;color:var(--navy);font-size:.95rem;font-weight:700;line-height:1.35;}
-.card p,.card li{color:#4A5568;font-size:.86rem;line-height:1.6;margin:0;}
-.card ul{margin:.3rem 0 0 1.1rem;padding:0;}
-.section-title{color:var(--navy);font-size:1rem;font-weight:700;margin:.3rem 0 0;line-height:1.4;}
-.empty{color:var(--muted);text-align:center;padding:1.6rem .8rem;font-size:.88rem;background:var(--card);border:1px solid var(--line);border-radius:8px;}
-.badge{display:inline-block;border-radius:999px;padding:.15rem .7rem;font-size:.74rem;font-weight:700;}
-.b-ok{background:var(--sage-l);color:#2F4A37;}.b-bad{background:#F7E6E3;color:#7A2F26;}
+/* Sidebar file uploader */
+[data-testid="stSidebar"] [data-testid="stFileUploaderDropzone"]{
+ background:#FFFFFF!important;border:1.5px dashed #C3B5F6!important;border-radius:12px!important;
+ padding:.62rem .65rem!important;
+}
+[data-testid="stSidebar"] [data-testid="stFileUploaderDropzone"] span,
+[data-testid="stSidebar"] [data-testid="stFileUploaderDropzone"] small,
+[data-testid="stSidebar"] [data-testid="stFileUploaderDropzone"] div{color:#2A1B63!important;}
+[data-testid="stSidebar"] [data-testid="stFileUploaderDropzone"] button{
+ background:#5B41C4!important;color:#FFFFFF!important;border:1px solid #5B41C4!important;
+ border-radius:8px!important;font-weight:700!important;padding:.3rem .75rem!important;
+ opacity:1!important;visibility:visible!important;
+}
+[data-testid="stSidebar"] [data-testid="stFileUploaderDropzone"] button:hover{
+ background:#2A1B63!important;border-color:#2A1B63!important;color:#FFFFFF!important;
+}
+.file-chip{
+ background:rgba(255,255,255,.13);border:1px solid rgba(255,255,255,.22);
+ border-radius:10px;padding:.42rem .6rem;
+}
+.file-chip-name{font-size:.78rem;font-weight:700;color:#fff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.file-chip-meta{font-size:.7rem;color:#E2DCFF;}
+.st-key-remove_file_btn button{
+ min-height:2.3rem!important;padding:.35rem .55rem!important;text-align:center!important;
+ background:rgba(255,255,255,.15)!important;border:1px solid rgba(255,255,255,.28)!important;
+ color:#fff!important;font-size:.76rem!important;
+}
+.st-key-remove_file_btn button p{font-size:.76rem!important;color:#fff!important;}
 
-/* sidebar */
-[data-testid="stSidebar"]{background:var(--card);border-right:1px solid var(--line);}
-[data-testid="stSidebarUserContent"]{padding:1rem 1.1rem 1.2rem !important;}
-[data-testid="stSidebar"] [data-testid="stVerticalBlock"]{gap:.8rem;}
-.brand{display:flex;align-items:center;gap:.75rem;padding:.2rem 0 1rem;border-bottom:1px solid var(--line);}
-.brand-logo{flex:0 0 40px;width:40px;height:40px;border-radius:9px;background:var(--navy);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:.95rem;font-family:"Source Serif 4",Georgia,serif;}
-.brand-text{min-width:0;}
-.brand-name{font-weight:700;font-size:1.2rem;color:var(--navy);line-height:1.2;}
-.brand-tag{font-size:.74rem;color:var(--muted);line-height:1.35;margin-top:.1rem;}
-.side-card{background:var(--ivory);border:1px solid var(--line);border-radius:8px;padding:.65rem .85rem;}
-.side-label{font-size:.7rem;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);line-height:1.3;}
-.side-value{font-size:.95rem;font-weight:600;color:var(--navy);margin-top:.1rem;line-height:1.35;overflow-wrap:anywhere;}
-.side-sub{font-size:.8rem;color:var(--muted);line-height:1.4;}
-.status{font-size:.84rem;line-height:1.5;border-radius:8px;padding:.55rem .75rem;border:1px solid var(--line);background:var(--ivory);color:var(--text);overflow-wrap:anywhere;}
-.status.ok{background:var(--sage-l);border-color:#CBD7CA;color:#2F4A37;}
-.status.warn{background:#F8F1DC;border-color:#E8D9A8;color:#6B4E12;}
-.status.err{background:#F7E6E3;border-color:#E3BBB4;color:#7A2F26;}
-.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:.45rem;}
-[data-testid="stSidebar"] [data-testid="stFileUploaderDropzone"]{padding:.8rem;border-radius:8px;}
-[data-testid="stSidebar"] .stButton > button{min-height:2.4rem;}
+.status{font-size:.75rem;line-height:1.4;border-radius:10px;padding:.5rem .65rem;
+ border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.1);color:#fff;overflow-wrap:anywhere;}
+.status.ok{background:rgba(31,164,99,.22);border-color:rgba(130,235,180,.38);color:#E8FFF3;}
+.status.warn{background:rgba(217,155,54,.22);border-color:rgba(255,220,145,.38);color:#FFF5DC;}
+.status.err{background:rgba(217,56,78,.24);border-color:rgba(255,170,185,.4);color:#FFE8EC;}
 
-/* login */
-.login-hero{background:var(--navy-d);border-radius:12px;padding:2.2rem 2rem;min-height:440px;}
-.login-hero .brand{border-bottom:0;padding-bottom:0;}
-.login-hero .brand-name{color:#F7F6F0 !important;font-size:1.3rem;}
-.login-hero .brand-logo{background:var(--sage);}
-.login-hero .brand-tag{color:#B8C0CF !important;}
-.login-title{color:#F7F6F0 !important;font-size:1.75rem;font-weight:700;line-height:1.3;margin:2.2rem 0 .8rem;}
-.login-desc{color:#D5DAE3 !important;font-size:.95rem;line-height:1.65;}
-.login-point{color:#E8EBF1 !important;font-size:.9rem;margin-top:.9rem;padding-left:.9rem;border-left:3px solid var(--sage);line-height:1.5;}
-.login-form-title{color:var(--navy);font-size:1.5rem;font-weight:700;margin-top:1.4rem;line-height:1.3;}
-.login-form-sub{color:var(--muted);font-size:.9rem;margin:.25rem 0 .7rem;line-height:1.5;}
+/* KPI cards matching reference */
+.kpi-row-4{display:grid;grid-template-columns:repeat(4,1fr);gap:.85rem;}
+@media(max-width:1050px){.kpi-row-4{grid-template-columns:repeat(2,1fr);}}
+@media(max-width:600px){.kpi-row-4{grid-template-columns:1fr;}}
+.kpi-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:.85rem;}
+.kpi{
+ background:var(--card);border:1px solid var(--line);border-radius:15px;
+ padding:.85rem 1rem;box-shadow:0 4px 16px rgba(70,50,155,.045);
+}
+.kpi-top{display:flex;align-items:center;gap:.45rem;}
+.kpi-ic{font-size:.92rem;line-height:1;}
+.kpi-label{font-size:.78rem;font-weight:650;color:#4D476A;line-height:1.25;}
+.kpi-value{font-size:1.55rem;font-weight:800;color:#19113D;line-height:1.15;margin-top:.32rem;overflow-wrap:anywhere;}
+.kpi-sub{font-size:.74rem;color:var(--muted);margin-top:.18rem;line-height:1.32;}
 
-/* controls */
-.stButton > button,.stDownloadButton > button,[data-testid="stFormSubmitButton"] > button{border-radius:8px;font-weight:600;border:1px solid var(--line);}
-.stButton > button[kind="primary"],.stDownloadButton > button[kind="primary"],[data-testid="stFormSubmitButton"] > button[kind="primary"]{background:var(--navy);border-color:var(--navy);color:#fff;}
-.stButton > button[kind="primary"]:hover,[data-testid="stFormSubmitButton"] > button[kind="primary"]:hover{background:var(--navy-d);border-color:var(--navy-d);color:#fff;}
-.stTabs [data-baseweb="tab-list"]{gap:2px;border-bottom:1px solid var(--line);}
-.stTabs [data-baseweb="tab"]{padding:.45rem .85rem;color:var(--muted);}
-.stTabs [data-baseweb="tab"] p{font-size:.88rem;}
-.stTabs [aria-selected="true"]{color:var(--navy) !important;}
-.stTabs [data-baseweb="tab-highlight"]{background:var(--navy);}
-[data-testid="stFileUploaderDropzone"]{background:var(--card);border:1.5px dashed var(--sage);border-radius:8px;}
-[data-testid="stPlotlyChart"]{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:2px 4px;}
-[data-testid="stDataFrame"]{border:1px solid var(--line);border-radius:8px;overflow:hidden;}
-[data-testid="stExpander"]{background:var(--card);border:1px solid var(--line);border-radius:8px;}
-[data-testid="stExpander"] summary{padding:.5rem .9rem;}
-[data-testid="stExpander"] summary p{font-size:.9rem;font-weight:600;}
+/* Insights & callouts */
+.insight-item{display:flex;align-items:flex-start;gap:.55rem;padding:.4rem 0;font-size:.83rem;line-height:1.45;color:#2E284D;}
+.insight-ic{font-size:.9rem;line-height:1.35;flex:0 0 auto;}
+
+.callout{border-radius:12px;padding:.72rem .95rem;font-size:.85rem;line-height:1.5;border:1px solid;}
+.callout.info,.callout.ok{background:var(--green-bg);border-color:#BEE9D2;color:var(--green-fg);}
+.callout.warn{background:var(--amber-bg);border-color:#F2D8A2;color:var(--amber-fg);}
+.callout.err{background:var(--red-bg);border-color:#F5C2CA;color:var(--red-fg);}
+.callout.note{background:var(--purple-light);border-color:#D8CFFB;color:#473882;}
+
+.section-title{color:#19113D;font-size:1.05rem;font-weight:750;margin:.12rem 0 0;line-height:1.35;}
+.empty{color:var(--muted);text-align:center;padding:1.4rem .9rem;font-size:.88rem;background:var(--card);border:1px solid var(--line);border-radius:14px;}
+
+/* Styled HTML tables & badges matching reference */
+.ui-table-wrap{
+ background:#FFFFFF;border:1px solid var(--line);border-radius:14px;
+ overflow-x:auto;box-shadow:0 4px 14px rgba(70,50,155,.04);
+}
+table.ui-tbl{width:100%;border-collapse:collapse;font-size:.82rem;}
+table.ui-tbl th{
+ text-align:left;padding:.58rem .75rem;font-size:.74rem;font-weight:700;
+ color:#6B6585;border-bottom:1px solid var(--line);background:#FAF9FF;white-space:nowrap;
+}
+table.ui-tbl td{
+ padding:.55rem .75rem;border-bottom:1px solid #F1EFF9;color:#211A42;
+ vertical-align:middle;white-space:nowrap;
+}
+table.ui-tbl tr:last-child td{border-bottom:0;}
+table.ui-tbl tr:hover td{background:#F8F6FF;}
+.stu-cell{display:inline-flex;align-items:center;gap:.45rem;font-weight:650;color:#1F1842;}
+.stu-av{
+ width:22px;height:22px;border-radius:50%;background:#EEEAFE;color:#5B41C4;
+ display:inline-flex;align-items:center;justify-content:center;font-size:.72rem;font-weight:700;flex:0 0 auto;
+}
+.pill{display:inline-block;padding:.18rem .6rem;border-radius:999px;font-size:.72rem;font-weight:700;line-height:1.25;}
+.pill-red{background:var(--red-bg);color:var(--red-fg);}
+.pill-green{background:var(--green-bg);color:var(--green-fg);}
+.pill-amber{background:var(--amber-bg);color:var(--amber-fg);}
+.pill-muted{background:#F0EEF8;color:#5B5578;}
+.prob-pill{
+ display:inline-block;padding:.18rem .55rem;border-radius:8px;font-size:.74rem;font-weight:750;
+ background:#FFE6EA;color:#C92A3E;min-width:44px;text-align:center;
+}
+.prob-pill-low{background:#EFECFF;color:#4B36B8;}
+.prob-bar-wrap{display:inline-flex;align-items:center;gap:.5rem;min-width:125px;}
+.prob-bar-track{width:76px;height:7px;border-radius:999px;background:#EDEAF8;overflow:hidden;display:inline-block;}
+.prob-bar-fill{height:100%;border-radius:999px;background:#5B41C4;}
+.prob-bar-fill.high{background:#E03E52;}
+
+/* Profile summary & detail cards */
+.profile-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:.85rem;}
+@media(max-width:1050px){.profile-grid{grid-template-columns:repeat(2,1fr);}}
+@media(max-width:600px){.profile-grid{grid-template-columns:1fr;}}
+.p-stat{background:#fff;border:1px solid var(--line);border-radius:15px;padding:.85rem 1rem;box-shadow:0 4px 16px rgba(70,50,155,.045);}
+.p-stat-k{font-size:.7rem;font-weight:750;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);}
+.p-stat-v{font-size:1.35rem;font-weight:800;color:#19113D;margin-top:.22rem;line-height:1.2;overflow-wrap:anywhere;}
+.p-stat-s{font-size:.78rem;color:#5F5A7A;margin-top:.2rem;}
+.detail-kv{display:grid;grid-template-columns:repeat(2,1fr);gap:.65rem .9rem;margin-top:.45rem;}
+@media(max-width:750px){.detail-kv{grid-template-columns:1fr;}}
+.kv-item{
+ display:flex;justify-content:space-between;align-items:center;gap:.75rem;
+ padding:.62rem .85rem;border-radius:11px;background:#FAF9FF;border:1px solid #ECE8FA;
+}
+.kv-label{font-size:.82rem;color:#656082;font-weight:600;}
+.kv-val{font-size:.86rem;color:#19113D;font-weight:750;text-align:right;}
+
+.stButton>button,.stDownloadButton>button,[data-testid="stFormSubmitButton"]>button{
+ border-radius:10px;font-weight:650;border:1px solid var(--line);
+}
+.stButton>button[kind="primary"],.stDownloadButton>button[kind="primary"],[data-testid="stFormSubmitButton"]>button[kind="primary"]{
+ background:var(--purple);border-color:var(--purple);color:#fff;
+}
+.stButton>button[kind="primary"]:hover{background:var(--purple-dark);border-color:var(--purple-dark);color:#fff;}
+.st-key-back_dir_btn button,.st-key-syn_prof_back button{
+ background:#F1EEFD!important;border:1px solid #D7CEFA!important;color:#2A1B63!important;border-radius:10px!important;
+}
+.st-key-back_dir_btn button p,.st-key-syn_prof_back button p{color:#2A1B63!important;font-weight:700!important;}
+[data-testid="stPlotlyChart"]{background:transparent;padding:0;}
+[data-testid="stDataFrame"]{border:1px solid var(--line);border-radius:14px;overflow:hidden;background:#fff;}
+@media(max-width:800px){.main .block-container,[data-testid="stMainBlockContainer"]{padding:1.1rem .8rem;}.ph-title{font-size:1.55rem;}}
 </style>
 """
 
 HIDE_SIDEBAR = """<style>[data-testid="stSidebar"],[data-testid="collapsedControl"],
 [data-testid="stSidebarCollapsedControl"]{display:none !important;}</style>"""
 
+login_css = """
+<style>
+[data-testid="stMainBlockContainer"]{max-width:1080px!important;padding:2.2rem 1.8rem 2rem!important}
+.login-hero{
+ min-height:520px;box-sizing:border-box;padding:2.4rem 2.2rem;border-radius:26px;
+ background:linear-gradient(155deg,#25165C 0%,#4932A8 56%,#6F56DB 100%);color:#fff;
+ box-shadow:0 20px 55px rgba(48,36,95,.22);display:flex;flex-direction:column;
+ justify-content:space-between;position:relative;overflow:hidden;
+}
+.login-brand{text-align:center;margin-bottom:1.1rem;}
+.login-logo{
+ width:56px;height:56px;margin:0 auto .55rem;border-radius:16px;
+ background:rgba(255,255,255,.16);border:1px solid rgba(255,255,255,.28);
+ display:flex;align-items:center;justify-content:center;font-size:1.8rem;
+}
+.login-brand-name{font-size:2.1rem;font-weight:800;line-height:1.1;color:#fff;letter-spacing:-.02em}
+.login-brand-tag{font-size:.92rem;color:#E6E1FF;font-weight:500;margin-top:.3rem;line-height:1.4}
+.login-art{
+ margin:1rem auto 0;width:100%;max-width:340px;background:rgba(255,255,255,.11);
+ border:1px solid rgba(255,255,255,.2);border-radius:18px;padding:1rem 1.15rem;
+}
+.login-art-top{display:flex;align-items:center;justify-content:space-between;margin-bottom:.7rem;}
+.login-art-dots span{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:4px;background:rgba(255,255,255,.55);}
+.login-art-bars{display:flex;align-items:flex-end;gap:.55rem;height:78px;padding:.35rem .5rem;background:rgba(255,255,255,.12);border-radius:10px;}
+.login-art-bar{flex:1;border-radius:6px 6px 2px 2px;background:linear-gradient(180deg,#A5F3FC 0%,#67E8F9 100%);}
+.login-art-books{display:flex;gap:.45rem;margin-top:.65rem;align-items:center;}
+.book-pill{height:14px;border-radius:4px;font-size:.65rem;font-weight:700;display:flex;align-items:center;justify-content:center;color:#25165C;}
+
+.login-panel-title{font-size:1.75rem;font-weight:800;color:#1C1242;letter-spacing:-.03em;margin:.15rem 0 .2rem;text-align:center;}
+.login-panel-sub{font-size:.9rem;color:#686282;line-height:1.45;margin-bottom:.9rem;text-align:center;}
+[data-testid="stVerticalBlockBorderWrapper"]{
+ background:#fff!important;border:1px solid #E6E1F5!important;border-radius:20px!important;
+ padding:1.15rem 1.3rem!important;box-shadow:0 16px 44px rgba(48,36,95,.08)!important
+}
+[data-testid="stForm"]{background:transparent!important;border:0!important;padding:0!important}
+[data-testid="stForm"] label p,[data-testid="stWidgetLabel"] p{
+ color:#25175C!important;font-weight:700!important;font-size:.86rem!important;opacity:1!important
+}
+[data-testid="stForm"] input,[data-testid="stForm"] [data-baseweb="select"]>div{
+ background:#FFFFFF!important;color:#1E2940!important;border:1px solid #D8D2EE!important;
+ border-radius:10px!important;min-height:42px!important
+}
+[data-testid="stForm"] input::placeholder{color:#7A7494!important;opacity:1!important}
+[data-testid="stForm"] input:focus,[data-testid="stForm"] [data-baseweb="select"]>div:focus-within{
+ border-color:#5B41C4!important;box-shadow:0 0 0 3px rgba(91,65,196,.15)!important
+}
+[data-testid="stFormSubmitButton"]>button{
+ background:#6845E8!important;border:1px solid #6845E8!important;color:#fff!important;
+ min-height:44px!important;border-radius:11px!important;font-weight:750!important;font-size:.95rem!important
+}
+[data-testid="stFormSubmitButton"]>button:hover{background:#2A1B63!important;border-color:#2A1B63!important}
+[data-testid="stFormSubmitButton"] button,[data-testid="stFormSubmitButton"] button *{
+ color:#fff!important;opacity:1!important;visibility:visible!important
+}
+.st-key-auth_tab_login button,.st-key-auth_tab_signup button{min-height:40px;border-radius:10px;font-weight:750;}
+.login-footer-link{text-align:center;font-size:.84rem;color:#686282;margin-top:.75rem;}
+@media(max-width:900px){
+ [data-testid="stMainBlockContainer"]{padding:1.1rem .8rem!important}
+ .login-hero{min-height:unset;padding:1.8rem 1.3rem;border-radius:18px}
+}
+</style>
+"""
+
 
 def inject_css(logged_in):
-    st.markdown(CSS + ("" if logged_in else HIDE_SIDEBAR), unsafe_allow_html=True)
+    st.markdown(
+        CSS + ("" if logged_in else login_css) + ("" if logged_in else HIDE_SIDEBAR),
+        unsafe_allow_html=True,
+    )
 
 
 # ----------------------------------------------------------------------------
@@ -280,30 +437,40 @@ def esc(x):
 
 
 def page_header(title, sub, A=None):
-    meta = ""
+    file_badge = ""
     if A is not None:
-        meta = (f'<div class="ph-meta">{esc(A["name"])} · {A["n"]} students · '
-                f'{esc(SCHEMAS[A["kind"]]["name"])}</div>')
-    st.markdown(f'<div class="ph"><div><div class="ph-title">{esc(title)}</div>'
-                f'<div class="ph-sub">{esc(sub)}</div></div>{meta}</div>', unsafe_allow_html=True)
-
-
-def kpis(items):
-    """items: (label, value, sub, accent_hex)"""
-    cards = "".join(
-        f'<div class="kpi" style="--accent:{a}"><div class="kpi-label">{esc(l)}</div>'
-        f'<div class="kpi-value">{esc(v)}</div><div class="kpi-sub">{esc(s)}</div></div>'
-        for l, v, s, a in items
+        file_badge = (
+            f'<div class="ph-file-pill"><span>📄</span><span>{esc(A["name"])}</span><span>▾</span></div>'
+        )
+    st.markdown(
+        f'<div class="ph"><div><div class="ph-title">{esc(title)}</div>'
+        f'<div class="ph-sub">{esc(sub)}</div></div>{file_badge}</div>',
+        unsafe_allow_html=True,
     )
-    st.markdown(f'<div class="kpi-row">{cards}</div>', unsafe_allow_html=True)
+
+
+def kpis(items, four_col=False):
+    cards = []
+    for item in items:
+        if len(item) == 5:
+            icon, l, v, s, a = item
+        else:
+            l, v, s, a = item
+            icon = "•"
+        cards.append(
+            f'<div class="kpi">'
+            f'<div class="kpi-top"><span class="kpi-ic" style="color:{esc(a)}">{esc(icon)}</span>'
+            f'<span class="kpi-label">{esc(l)}</span></div>'
+            f'<div class="kpi-value">{esc(v)}</div>'
+            f'<div class="kpi-sub">{esc(s)}</div>'
+            f'</div>'
+        )
+    row_cls = "kpi-row-4" if four_col else "kpi-row"
+    st.markdown(f'<div class="{row_cls}">{"".join(cards)}</div>', unsafe_allow_html=True)
 
 
 def callout(kind, body):
     st.markdown(f'<div class="callout {kind}">{body}</div>', unsafe_allow_html=True)
-
-
-def card(title, body_html):
-    st.markdown(f'<div class="card"><h4>{esc(title)}</h4>{body_html}</div>', unsafe_allow_html=True)
 
 
 def section_title(text):
@@ -319,12 +486,10 @@ def pct(a, b):
 
 
 def request_nav(page):
-    """Switch page. Works from callbacks and from normal script flow (no widget owns this key)."""
     st.session_state["page"] = page
 
 
 def safe_df(df):
-    """Make mixed-type object columns Arrow-safe for display."""
     out = df.copy()
     for c in out.columns:
         if out[c].dtype == object and str(pd.api.types.infer_dtype(out[c], skipna=True)).startswith("mixed"):
@@ -340,38 +505,35 @@ def show_df(df, height=None):
 
 
 def fit_h(rows, cap=300):
-    """Compact table height: fits the rows, capped so pages stay short."""
-    return int(min(cap, 40 + 35 * rows))
+    return int(min(cap, 40 + 35 * max(rows, 1)))
 
 
-def style_fig(fig, h=290, title=None, legend=False):
+def style_fig(fig, h=270, title=None, legend=False):
     fig.update_layout(
-        template="plotly_white", height=h, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-        font=dict(family="Inter, Segoe UI, Arial, sans-serif", size=12, color="#4A5568"),
-        margin=dict(t=46 if title else 16, b=100 if legend else 38, l=48, r=16),
+        template="plotly_white",
+        height=h,
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        font=dict(family="Inter, Segoe UI, Arial, sans-serif", size=11.5, color="#4A4566"),
+        margin=dict(t=36 if title else 14, b=52 if legend else 34, l=42, r=14),
         hoverlabel=dict(bgcolor="white", font_size=12, bordercolor=LINE),
         showlegend=legend,
     )
     if legend:
-        fig.update_layout(legend=dict(orientation="h", yanchor="top", y=-0.34, x=0, title_text="", font=dict(size=11)))
+        fig.update_layout(legend=dict(orientation="h", yanchor="top", y=-0.16, x=0.5, xanchor="center", title_text="", font=dict(size=11)))
     if title:
-        fig.update_layout(title=dict(text=title, x=0, xanchor="left", font=dict(size=14, color=NAVY)))
-    fig.update_xaxes(gridcolor="#EDEDE6", zeroline=False, linecolor=LINE)
-    fig.update_yaxes(gridcolor="#EDEDE6", zeroline=False, linecolor=LINE)
+        fig.update_layout(title=dict(text=title, x=0, xanchor="left", font=dict(size=13.5, color="#19113D")))
+    fig.update_xaxes(gridcolor="#EFEDF7", zeroline=False, linecolor="#E2DDF2")
+    fig.update_yaxes(gridcolor="#EFEDF7", zeroline=False, linecolor="#E2DDF2")
     return fig
 
 
 def plot(fig, key=None):
-    """Render a figure; None means there is nothing to draw."""
     if fig is None:
         st.markdown('<div class="empty">Not enough data available to draw this chart.</div>',
                     unsafe_allow_html=True)
     else:
         st.plotly_chart(fig, use_container_width=True, key=key, theme=None)
-
-
-def has_values(df, col):
-    return col in df.columns and pd.to_numeric(df[col], errors="coerce").notna().any()
 
 
 def fmt(v):
@@ -381,24 +543,31 @@ def fmt(v):
 
 
 # ----------------------------------------------------------------------------
-# Data layer: upload validation, analysis, flags, exports
+# Data layer: upload validation, analysis, exports
 # ----------------------------------------------------------------------------
+def _csv_separator(data):
+    head = data[:20000].split(b"\n", 1)[0]
+    return ";" if head.count(b";") > head.count(b",") else ","
+
+
 def read_csv_bytes(data):
     last = None
+    sep = _csv_separator(data)
     for enc in ("utf-8-sig", "latin-1"):
         try:
-            return pd.read_csv(io.BytesIO(data), encoding=enc), None
+            return pd.read_csv(io.BytesIO(data), encoding=enc, sep=sep), None
         except pd.errors.EmptyDataError:
             return None, "The file is empty."
-        except Exception as exc:  # parser errors etc.
+        except Exception as exc:
             last = exc
     return None, f"The file could not be read as CSV ({last})."
 
 
 def to_numeric_like_pipeline(series, col, kind):
-    """Numeric view of the *uploaded* values, using the same mapping as pipeline.py."""
     if kind == "xapi" and col in XAPI_BINARY_MAP:
         return series.map(XAPI_BINARY_MAP[col])
+    if kind == "synthetic" and col in SYNTHETIC_BINARY_MAP:
+        return map_binary_series(series, SYNTHETIC_BINARY_MAP[col])
     return pd.to_numeric(series, errors="coerce")
 
 
@@ -408,13 +577,15 @@ def validate_upload(raw):
     if raw.shape[1] == 0 or len(raw) == 0:
         v["errors"].append("The file contains no data rows or no columns.")
         return v
+    if U.om.detect_uci(raw):
+        return U.validate_uci_upload(raw)
     cleaned = clean_columns(raw)
     kind = detect_dataset_type(cleaned)
     v["kind"] = kind
     if kind is None:
         v["errors"].append(
             "The columns do not match a supported dataset. The pipeline needs at least 3 recognised columns "
-            "from one schema (see 'Supported datasets' in the sidebar).")
+            "from one schema.")
         return v
     if v["n"] < MIN_RECORDS:
         v["errors"].append(f"Only {v['n']} records found. {RECORD_RULE}")
@@ -424,7 +595,8 @@ def validate_upload(raw):
     sch = SCHEMAS[kind]
     for col in sch["features"]:
         found = col in cleaned.columns
-        role = "Categorical (text)" if (kind == "xapi" and col in XAPI_BINARY_MAP) else "Numeric"
+        is_cat = (kind == "xapi" and col in XAPI_BINARY_MAP) or (kind == "synthetic" and col in SYNTHETIC_BINARY_MAP)
+        role = "Categorical (binary)" if is_cat else "Numeric"
         row = {"Column": col, "Role": role, "Found": "Yes" if found else "No", "Missing": "", "Invalid": ""}
         if found:
             s = cleaned[col]
@@ -442,35 +614,12 @@ def validate_upload(raw):
                     v["errors"].append(f"Column '{col}' has no valid numeric values.")
             elif invalid:
                 v["warnings"].append(
-                    f"Column '{col}': {invalid} value(s) are not valid and will be treated as missing "
-                    "(filled with the column median).")
+                    f"Column '{col}': {invalid} value(s) are not valid and will be treated as missing.")
         v["rows"].append(row)
-    absent = [c for c in sch["features"] if c not in cleaned.columns]
-    if absent:
-        extra = ""
-        if kind == "mtech" and "AVG" not in cleaned.columns:
-            extra = " 'AVG' is missing, so the derived score will be the mean of the other indicators."
-        v["warnings"].append(f"{len(absent)} recognised column(s) not in file and will be skipped: "
-                             f"{', '.join(absent)}.{extra}")
-    v["dup_rows"] = int(cleaned.duplicated().sum())
-    if v["dup_rows"]:
-        v["warnings"].append(f"{v['dup_rows']} fully duplicated row(s) found. They are kept and analysed as "
-                             "separate students; remove them first if they are accidental.")
-    if "Student ID" in cleaned.columns:
-        v["dup_ids"] = int(cleaned["Student ID"].duplicated().sum())
-        if v["dup_ids"]:
-            v["warnings"].append(f"{v['dup_ids']} repeated student ID(s) found.")
-    else:
-        v["warnings"].append("No 'Student ID' or 'Roll Number' column. Row numbers 1 to N will be used as IDs.")
-    if kind == "mtech":
-        qmissing = [c for c in QUIZ_COLS if c not in cleaned.columns]
-        if qmissing and len(qmissing) < len(QUIZ_COLS):
-            v["warnings"].append(f"Quiz columns not found: {', '.join(qmissing)}.")
     return v
 
 
 def build_analysis(name, raw, progress=None):
-    """Run the unchanged backend and assemble everything the pages need."""
     step = progress or (lambda p, t: None)
     step(10, "Reading column names...")
     cleaned = clean_columns(raw).reset_index(drop=True)
@@ -489,11 +638,7 @@ def build_analysis(name, raw, progress=None):
     orig = cleaned.copy()
     if id_col not in orig.columns:
         orig.insert(0, id_col, range(1, n + 1))
-    quiz_cols = [c for c in prep["quiz_cols"] if c in df.columns]
-    for c in quiz_cols:
-        df[c] = pd.to_numeric(df[c], errors="coerce")
 
-    # per-indicator processing trail (original vs processed)
     trail = []
     for c in features:
         raw_num = to_numeric_like_pipeline(orig[c], c, kind)
@@ -515,7 +660,7 @@ def build_analysis(name, raw, progress=None):
     for c in sch["high_concern"]:
         if c in df.columns:
             for i in np.where(df[c].values >= 1)[0]:
-                reasons[i].append("More than 7 absence days recorded")
+                reasons[i].append("Backlog / elevated concern recorded")
                 reason_cols[i].append(c)
     df["Reasons"] = ["; ".join(r) if r else "No indicator below the class lower quartile" for r in reasons]
     df["_reason_cols"] = reason_cols
@@ -530,58 +675,12 @@ def build_analysis(name, raw, progress=None):
 
     return {
         "name": name, "n": n, "kind": kind, "id_col": id_col, "features": features,
-        "score_col": "primary_score", "score_label": prep["score_label"], "quiz_cols": quiz_cols,
+        "score_col": "primary_score", "score_label": prep["score_label"],
         "df": df, "orig": orig, "metrics": metrics, "pca_variance": prep["pca_variance"],
         "X_scaled": prep["X_scaled"], "trail": trail, "quartiles": quart, "k_eval": None,
+        "attendance_audit": prep.get("attendance_audit"),
         "built": datetime.now().strftime("%Y-%m-%d %H:%M"),
     }
-
-
-def results_table(A, basis, only_flagged=False):
-    """basis: 'original' (as uploaded) or 'processed' (winsorized + imputed values used by the model)."""
-    df = A["df"]
-    src = A["orig"] if basis == "original" else df
-    out = pd.DataFrame({A["id_col"]: df[A["id_col"]].values})
-    for c in A["features"]:
-        out[c] = src[c].values
-    for c in A["quiz_cols"]:
-        out[c] = df[c].values          # quiz columns are never altered by the pipeline
-    out["Derived_Score_(from_processed_values)"] = df[A["score_col"]].round(4).values
-    out["Grade_(derived)"] = df["Grade"].values
-    out["Risk_Tier"] = df["cluster"].values
-    out["Risk_Level"] = df["risk_level"].values
-    out["Flag_Basis"] = df["Flag basis"].values
-    out["In_Intervention_List"] = np.where(df["In intervention list"], "Yes", "No")
-    out["Possible_Indicators"] = df["Reasons"].values
-    if "actual_class" in df.columns:
-        out["Provided_Class_Label"] = df["actual_class"].values
-    out.insert(1, "Value_Basis", "Original uploaded values" if basis == "original"
-               else "Processed values (winsorized 1st-99th pct, median-imputed)")
-    if only_flagged:
-        out = out[df["In intervention list"].values].copy()
-        out = out.assign(_p=df.loc[df["In intervention list"], "Priority"].values,
-                         _s=df.loc[df["In intervention list"], A["score_col"]].values)
-        out = out.sort_values(["_p", "_s"]).drop(columns=["_p", "_s"])
-    return out
-
-
-def class_summary(A):
-    df, m = A["df"], A["metrics"]
-    counts = df["cluster"].value_counts()
-    rows = [
-        ("Source file", A["name"]), ("Analysis time", A["built"]),
-        ("Dataset type", SCHEMAS[A["kind"]]["name"]), ("Students analysed", A["n"]),
-        ("Indicators used", len(A["features"])), ("Clusters (K)", m["n_clusters"]),
-    ]
-    rows += [(f"Students - {t}", int(counts.get(t, 0))) for t in TIERS]
-    rows += [(f"Students - Grade {g}", int((df["Grade"] == g).sum())) for g in GRADES]
-    rows += [
-        ("Students in intervention list (At-Risk tier or Grade F)", int(df["In intervention list"].sum())),
-        (f"Mean {A['score_label']} (processed)", round(float(df[A["score_col"]].mean()), 3)),
-        ("Silhouette score", round(m["silhouette"], 4)), ("Davies-Bouldin index", round(m["davies_bouldin"], 4)),
-        ("Note", "Tiers are relative groupings within this upload, not dropout predictions."),
-    ]
-    return pd.DataFrame(rows, columns=["Metric", "Value"]).astype({"Value": str})
 
 
 def to_csv_bytes(df):
@@ -589,7 +688,7 @@ def to_csv_bytes(df):
 
 
 # ----------------------------------------------------------------------------
-# Authentication (credentials live in .streamlit/secrets.toml, never in this file)
+# Authentication (Login + Sign Up)
 # ----------------------------------------------------------------------------
 HASH_SCHEME = "pbkdf2_sha256"
 MAX_FAILED, LOCK_SECONDS = 5, 30
@@ -597,7 +696,6 @@ _DUMMY_HASH = f"{HASH_SCHEME}$600000${'00' * 16}${'00' * 32}"
 
 
 def verify_password(password, stored):
-    """Check a password against 'pbkdf2_sha256$iterations$salt_hex$hash_hex' in constant time."""
     try:
         scheme, iters, salt_hex, hash_hex = str(stored).split("$")
         if scheme != HASH_SCHEME:
@@ -609,7 +707,6 @@ def verify_password(password, stored):
 
 
 def load_accounts():
-    """Read accounts from st.secrets['edulens']['users']. Returns {} if none are configured."""
     accounts = {}
     try:
         users = st.secrets["edulens"]["users"]
@@ -624,92 +721,200 @@ def load_accounts():
     return accounts
 
 
-def authenticate(username, password, role):
-    """Returns (account or None, error message). The same message is used for every credential failure."""
-    accounts = load_accounts()
+def _create_session_account(username: str, full_name: str, password: str, role: str):
+    uname = username.strip().lower()
+    custom = st.session_state.setdefault("custom_users", {})
+    if uname in custom:
+        return False, "An account with that username already exists in this session."
+    salt_hex = b"edulens_session_salt".hex()
+    digest_hex = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), 200000).hex()
+    custom[uname] = {
+        "name": full_name.strip() or username.strip(),
+        "roles": [role],
+        "hash": f"{HASH_SCHEME}$200000${salt_hex}${digest_hex}",
+    }
+    return True, None
+
+
+def authenticate(username, password, role=None):
+    accounts = {**st.session_state.get("custom_users", {}), **load_accounts()}
     if not accounts:
         return None, "no_accounts"
     acct = accounts.get(username.strip().lower())
-    ok = verify_password(password, acct["hash"] if acct else _DUMMY_HASH)   # dummy check keeps timing similar
-    if acct and ok and role in acct["roles"]:
-        return acct, None
-    return None, "Incorrect username, password or role."
+    ok = verify_password(password, acct["hash"] if acct else _DUMMY_HASH)
+    if acct and ok and (role is None or role in acct["roles"]):
+        chosen_role = role if (role and role in acct["roles"]) else acct["roles"][0]
+        return {**acct, "assigned_role": chosen_role}, None
+    return None, "Incorrect username or password."
 
 
 def login_page():
-    left, right = st.columns([1.1, 1], gap="large")
+    mode = st.session_state.setdefault("auth_mode", "Login")
+    left, right = st.columns([1.02, 0.98], gap="large")
     with left:
         st.markdown(
-            f'<div class="login-hero"><div class="brand"><div class="brand-logo">EL</div><div>'
-            f'<div class="brand-name">{PRODUCT_NAME}</div><div class="brand-tag">{PRODUCT_TAG}</div></div></div>'
-            '<div class="login-title">See which students need attention, and why.</div>'
-            '<div class="login-desc">Upload a class dataset and get an overview of performance, relative risk groups '
-            'and an intervention list. Built to support faculty decisions, not to replace them.</div>'
-            '<div class="login-point">Class overview with grade and risk distributions</div>'
-            '<div class="login-point">Intervention list with the indicators behind each flag</div>'
-            '<div class="login-point">Cluster analysis explained in plain language, with CSV reports</div></div>',
-            unsafe_allow_html=True)
+            f'<section class="login-hero">'
+            f'<div class="login-brand">'
+            f'<div class="login-logo">🎓</div>'
+            f'<div class="login-brand-name">{PRODUCT_NAME}</div>'
+            f'<div class="login-brand-tag">{PRODUCT_TAG}</div>'
+            f'</div>'
+            '<div class="login-art">'
+            '<div class="login-art-top">'
+            '<div class="login-art-dots"><span></span><span></span><span></span></div>'
+            '<span style="font-size:.72rem;font-weight:700;color:#E2DCFF;">Cohort Analytics</span>'
+            '</div>'
+            '<div class="login-art-bars">'
+            '<div class="login-art-bar" style="height:42%;"></div>'
+            '<div class="login-art-bar" style="height:64%;"></div>'
+            '<div class="login-art-bar" style="height:52%;"></div>'
+            '<div class="login-art-bar" style="height:82%;"></div>'
+            '<div class="login-art-bar" style="height:94%;"></div>'
+            '</div>'
+            '<div class="login-art-books">'
+            '<div class="book-pill" style="flex:1.2;background:#FDE68A;">Overview</div>'
+            '<div class="book-pill" style="flex:1;background:#BBF7D0;">Directory</div>'
+            '<div class="book-pill" style="flex:1.1;background:#FECDD3;">At-Risk</div>'
+            '</div>'
+            '</div>'
+            '</section>',
+            unsafe_allow_html=True,
+        )
+
     with right:
-        st.markdown('<div class="login-form-title">Sign in</div>'
-                    '<div class="login-form-sub">Use the account issued to you by your administrator.</div>',
-                    unsafe_allow_html=True)
-        no_accounts = not load_accounts()
-        with st.form("login_form"):
-            role = st.selectbox("Role", list(ROLES))
-            user = st.text_input("Username", placeholder="Your username")
-            pw = st.text_input("Password", type="password", placeholder="Your password")
-            go_btn = st.form_submit_button("Sign in", type="primary", use_container_width=True,
-                                           disabled=no_accounts)
-        st.caption("Faculty Member: all pages and all downloads. Course Coordinator: all pages; downloads limited to "
-                   "the intervention list and class summary.")
-        if no_accounts:
-            st.error("No accounts are configured yet. Create one with make_user.py and add it to "
-                     ".streamlit/secrets.toml (see SETUP.md).")
-        if not go_btn:
-            return
-        wait = st.session_state.get("lock_until", 0) - time.time()
-        if wait > 0:
-            st.error(f"Too many failed attempts. Try again in {int(wait) + 1} seconds.")
-            return
-        problems = []
-        if not user.strip():
-            problems.append("Enter your username.")
-        if not pw:
-            problems.append("Enter your password.")
-        if problems:
-            for p in problems:
-                st.error(p)
-            return
-        acct, err = authenticate(user, pw, role)
-        if acct is None:
-            fails = st.session_state.get("login_fails", 0) + 1
-            st.session_state["login_fails"] = fails
-            if fails >= MAX_FAILED:
-                st.session_state.update(login_fails=0, lock_until=time.time() + LOCK_SECONDS)
-                st.error(f"Too many failed attempts. Locked for {LOCK_SECONDS} seconds.")
+        b1, b2 = st.columns(2)
+        with b1:
+            if st.button("Login", key="auth_tab_login",
+                         type="primary" if mode == "Login" else "secondary", use_container_width=True):
+                st.session_state["auth_mode"] = "Login"
+                st.rerun()
+        with b2:
+            if st.button("Sign Up", key="auth_tab_signup",
+                         type="primary" if mode == "Sign Up" else "secondary", use_container_width=True):
+                st.session_state["auth_mode"] = "Sign Up"
+                st.rerun()
+
+        with st.container(border=True):
+            has_any_account = bool({**st.session_state.get("custom_users", {}), **load_accounts()})
+            if mode == "Login":
+                st.markdown(
+                    '<div class="login-panel-title">Welcome Back! 👋</div>'
+                    '<div class="login-panel-sub">Login to access your EduLens dashboard</div>',
+                    unsafe_allow_html=True,
+                )
+                with st.form("login_form"):
+                    user = st.text_input("Username", placeholder="Enter your username")
+                    pw = st.text_input("Password", type="password", placeholder="Enter your password")
+                    go_btn = st.form_submit_button("Login →", type="primary", use_container_width=True,
+                                                   disabled=not has_any_account)
+                if not has_any_account:
+                    st.info("No account configured yet. Click Sign Up above to create one for this session.")
+                st.markdown(
+                    '<div class="login-footer-link">New to EduLens? Click <b>Sign Up</b> above to create an account.</div>',
+                    unsafe_allow_html=True,
+                )
+                if go_btn:
+                    wait = st.session_state.get("lock_until", 0) - time.time()
+                    if wait > 0:
+                        st.error(f"Too many failed attempts. Try again in {int(wait) + 1} seconds.")
+                        return
+                    if not user.strip() or not pw:
+                        st.error("Enter both username and password.")
+                        return
+                    acct, err = authenticate(user, pw, role=None)
+                    if acct is None:
+                        fails = st.session_state.get("login_fails", 0) + 1
+                        st.session_state["login_fails"] = fails
+                        if fails >= MAX_FAILED:
+                            st.session_state.update(login_fails=0, lock_until=time.time() + LOCK_SECONDS)
+                            st.error(f"Too many failed attempts. Locked for {LOCK_SECONDS} seconds.")
+                        else:
+                            st.error(err)
+                        return
+                    for k in ("login_fails", "lock_until"):
+                        st.session_state.pop(k, None)
+                    st.session_state.update(
+                        authenticated=True,
+                        username=user.strip().lower(),
+                        user=acct["name"],
+                        role=acct["assigned_role"],
+                        page=DEFAULT_PAGE,
+                    )
+                    st.rerun()
             else:
-                st.error(err)
-            return
-        for k in ("login_fails", "lock_until"):
-            st.session_state.pop(k, None)
-        st.session_state.update(authenticated=True, username=user.strip().lower(), user=acct["name"], role=role,
-                                page=DEFAULT_PAGE)
-        st.rerun()
+                st.markdown(
+                    '<div class="login-panel-title">Create Account ✨</div>'
+                    '<div class="login-panel-sub">Sign up to access your EduLens dashboard</div>',
+                    unsafe_allow_html=True,
+                )
+                with st.form("signup_form"):
+                    full_name = st.text_input("Full Name", placeholder="Enter your full name")
+                    role = st.selectbox("Role", list(ROLES))
+                    user = st.text_input("Username", placeholder="Choose a username")
+                    pw = st.text_input("Password", type="password", placeholder="Create a password (min 6 characters)")
+                    pw2 = st.text_input("Confirm Password", type="password", placeholder="Confirm your password")
+                    su_btn = st.form_submit_button("Sign Up →", type="primary", use_container_width=True)
+                st.markdown(
+                    '<div class="login-footer-link">Already have an account? Click <b>Login</b> above.</div>',
+                    unsafe_allow_html=True,
+                )
+                if su_btn:
+                    errs = []
+                    if not user.strip():
+                        errs.append("Choose a username.")
+                    if len(pw) < 6:
+                        errs.append("Password must be at least 6 characters.")
+                    if pw != pw2:
+                        errs.append("Passwords do not match.")
+                    if errs:
+                        for e in errs:
+                            st.error(e)
+                        return
+                    ok_new, err_new = _create_session_account(user, full_name, pw, role)
+                    if not ok_new:
+                        st.error(err_new)
+                        return
+                    st.session_state.update(
+                        authenticated=True,
+                        username=user.strip().lower(),
+                        user=full_name.strip() or user.strip(),
+                        role=role,
+                        page=DEFAULT_PAGE,
+                    )
+                    st.rerun()
 
 
 # ----------------------------------------------------------------------------
-# Session state, shell
+# Session state, sidebar & shell
 # ----------------------------------------------------------------------------
+SIDEBAR_NAV = [
+    ("Class Overview", ":material/home:"),
+    ("Student Directory", ":material/groups:"),
+    ("At-Risk Students", ":material/warning:"),
+    ("Student Profile", ":material/person:"),
+    ("Academic & Risk Lab", ":material/science:"),
+]
+
+
 def init_state():
-    for k, v in {"authenticated": False, "upload": None, "analysis": None, "page": DEFAULT_PAGE,
-                 "file_sig": None, "run_status": None}.items():
+    for k, v in {
+        "authenticated": False,
+        "upload": None,
+        "analysis": None,
+        "page": DEFAULT_PAGE,
+        "file_sig": None,
+        "run_status": None,
+        "uploader_nonce": 0,
+    }.items():
         st.session_state.setdefault(k, v)
 
 
 def logout():
-    """Clear everything: authentication, role, uploaded data and results."""
+    keep_custom = st.session_state.get("custom_users")
     for k in list(st.session_state.keys()):
         del st.session_state[k]
+    if keep_custom:
+        st.session_state["custom_users"] = keep_custom
 
 
 def get_analysis():
@@ -720,15 +925,10 @@ def allowed_pages():
     return ROLES.get(st.session_state.get("role"), {}).get("pages", [])
 
 
-def can_export(kind):
-    return kind in ROLES.get(st.session_state.get("role"), {}).get("exports", set())
-
-
 def current_status():
-    """(css class, message) describing the dataset: none / uploaded / running result / done / invalid / failed."""
     A, up, rs = get_analysis(), st.session_state.get("upload"), st.session_state.get("run_status")
     if A is not None:
-        return "ok", f"Analysis complete: {A['n']} students from {A['name']}."
+        return "ok", f"Analysis complete: {A['n']:,} students from {A['name']}."
     if rs:
         return rs
     if up is not None and up.get("error"):
@@ -736,15 +936,14 @@ def current_status():
     if up is not None and up.get("val") and up["val"]["errors"]:
         return "err", "Invalid dataset: " + up["val"]["errors"][0]
     if st.session_state.get("file_sig"):
-        return "warn", "Dataset uploaded but not analysed. Press Run Analysis."
+        return "warn", "File ready. Press Run Analysis."
     return "", "No dataset uploaded."
 
 
 def no_data_message():
     kind, msg = current_status()
     callout({"ok": "ok", "warn": "warn", "err": "err"}.get(kind, "note"),
-            f"<b>{esc(msg)}</b> Use the sidebar to upload a CSV and press Run Analysis; every number on the "
-            "analysis pages is computed from your data.")
+            f"<b>{esc(msg)}</b> Use the sidebar to upload a CSV file and press Run Analysis.")
 
 
 def require_data(title, sub):
@@ -756,12 +955,22 @@ def require_data(title, sub):
     return A
 
 
+def _clear_uploaded_file():
+    st.session_state["uploader_nonce"] = st.session_state.get("uploader_nonce", 0) + 1
+    st.session_state.update(
+        file_sig=None,
+        upload=None,
+        analysis=None,
+        run_status=None,
+        page=DEFAULT_PAGE,
+    )
+
+
 def run_analysis(f):
-    """Validate the uploaded file, run the unchanged backend, keep results in session state."""
-    st.session_state["analysis"] = None            # a new run invalidates earlier results
+    st.session_state["analysis"] = None
     st.session_state["run_status"] = None
     if f is None:
-        st.session_state["run_status"] = ("err", "Please upload a CSV file first.")
+        st.session_state["run_status"] = ("err", "Please select a CSV file first.")
         return
     raw, err = read_csv_bytes(f.getvalue())
     if err:
@@ -772,958 +981,379 @@ def run_analysis(f):
     val = validate_upload(raw)
     st.session_state["upload"] = {"name": f.name, "raw": raw, "error": None, "val": val}
     if val["errors"]:
-        st.session_state["run_status"] = ("err", "Invalid dataset: " + " ".join(val["errors"]) +
-                                          " Details are on Data Validation.")
+        st.session_state["run_status"] = ("err", "Invalid dataset: " + " ".join(val["errors"]))
         return
     bar = st.progress(0, text="Starting...")
     try:
-        A = build_analysis(f.name, raw, progress=lambda p, t: bar.progress(p, text=t))
+        if val["kind"] == "uci":
+            A = U.build_uci_analysis(f.name, raw, progress=lambda p, t: bar.progress(min(int(p), 100), text=t))
+        else:
+            A = build_analysis(f.name, raw, progress=lambda p, t: bar.progress(p, text=t))
     except Exception as exc:
         bar.empty()
         st.session_state["run_status"] = ("err", f"Analysis failed: {exc}")
         return
+    bar.empty()
     st.session_state["analysis"] = A
-    st.session_state["page"] = DEFAULT_PAGE
+    st.session_state["run_status"] = ("ok", f"Analysis complete: {A['n']:,} students from {A['name']}.")
+    if A["kind"] == "uci":
+        st.session_state["page"] = U.UCI_DEFAULT_PAGE
+    elif A["kind"] == "synthetic":
+        st.session_state["page"] = S.SYNTHETIC_DEFAULT_PAGE
+    else:
+        st.session_state["page"] = DEFAULT_PAGE
     st.rerun()
 
 
 def sidebar():
     with st.sidebar:
         st.markdown(
-            f'<div class="brand"><div class="brand-logo">EL</div><div class="brand-text">'
-            f'<div class="brand-name">{PRODUCT_NAME}</div><div class="brand-tag">{PRODUCT_TAG}</div></div></div>',
-            unsafe_allow_html=True)
-        st.markdown(
-            f'<div class="side-card"><div class="side-label">Welcome</div>'
-            f'<div class="side-value">{esc(st.session_state.get("user", ""))}</div>'
-            f'<div class="side-sub">{esc(st.session_state.get("role", ""))}</div></div>', unsafe_allow_html=True)
+            '<div class="brand2"><div class="brand2-ic">🎓</div><div class="brand2-n">EduLens</div>'
+            '<div class="brand2-t">Student Performance &amp;<br>Dropout Analytics</div></div>',
+            unsafe_allow_html=True,
+        )
 
-        f = st.file_uploader("Dataset (CSV file)", type=["csv"], key="uploader")
+        avail = set(ui_pages(allowed_pages()))
+        cur = st.session_state.get("page", DEFAULT_PAGE)
+        for idx, (label_txt, icon_str) in enumerate(SIDEBAR_NAV):
+            if label_txt in avail:
+                st.button(
+                    label_txt,
+                    key=f"side_nav_{idx}",
+                    icon=icon_str,
+                    type="primary" if cur == label_txt else "secondary",
+                    on_click=request_nav,
+                    args=(label_txt,),
+                    use_container_width=True,
+                )
+
+        st.markdown('<div class="side-sep"></div>', unsafe_allow_html=True)
+        st.markdown('<div class="side-nav-label">Student data (CSV)</div>', unsafe_allow_html=True)
+
+        nonce = st.session_state.get("uploader_nonce", 0)
+        f = st.file_uploader(
+            "Student data (CSV)",
+            type=["csv"],
+            key=f"uploader_{nonce}",
+            label_visibility="collapsed",
+        )
         sig = None if f is None else (getattr(f, "file_id", None) or (f.name, getattr(f, "size", 0)))
         if f is not None and sig != st.session_state.get("file_sig"):
-            # A different file was uploaded: old results no longer match it.
-            st.session_state.update(file_sig=sig, analysis=None, upload=None, run_status=None, page=DEFAULT_PAGE)
+            st.session_state.update(file_sig=sig, analysis=None, upload=None, run_status=None)
         elif f is None and st.session_state.get("file_sig") is not None:
             st.session_state["file_sig"] = None
-        if st.button("Run Analysis", type="primary", use_container_width=True, key="run_analysis"):
+
+        if f is not None:
+            sz_kb = getattr(f, "size", 0) / 1024.0
+            sz_txt = f"{sz_kb / 1024.0:.1f} MB" if sz_kb >= 1024 else f"{sz_kb:.1f} KB"
+            c_chip, c_del = st.columns([3.5, 1.35])
+            with c_chip:
+                st.markdown(
+                    f'<div class="file-chip"><div class="file-chip-name">📄 {esc(f.name)}</div>'
+                    f'<div class="file-chip-meta">{esc(sz_txt)}</div></div>',
+                    unsafe_allow_html=True,
+                )
+            with c_del:
+                if st.button("Remove", key="remove_file_btn", use_container_width=True, help="Remove file"):
+                    _clear_uploaded_file()
+                    st.rerun()
+
+        if st.button("Run Analysis", type="primary", use_container_width=True, key="run_analysis_btn"):
             run_analysis(f)
+
         kind, msg = current_status()
         st.markdown(f'<div class="status {kind}">{esc(msg)}</div>', unsafe_allow_html=True)
 
-        with st.expander("Supported datasets"):
-            st.markdown(
-                "**A. Academic Records (MTech)** needs at least 3 of: " + ", ".join(MTECH_FEATURE_COLS) +
-                " (numbers only). Optional: Student ID or Roll Number, QUIZ 1 to QUIZ 6.\n\n"
-                "**B. Classroom Engagement (xAPI)** needs at least 3 of: raisedhands, VisITedResources, "
-                "AnnouncementsView, Discussion (numbers); StudentAbsenceDays (Under-7 or Above-7); "
-                "ParentAnsweringSurvey (No or Yes); ParentschoolSatisfaction (Bad or Good). Optional: Class (H, M, L), "
-                "Topic, Semester, GradeID, SectionID.\n\n"
-                f"Column names must match exactly (extra spaces are trimmed). {RECORD_RULE}")
         if st.button("Log out", key="logout_btn", use_container_width=True):
             logout()
             st.rerun()
 
 
-def navbar(allowed):
-    """Horizontal top navigation: one native button per analysis page; the active page is filled."""
-    cur = st.session_state.get("page")
-    with st.container(key="navbar"):
-        cols = st.columns(len(allowed))
-        for i, (col, p) in enumerate(zip(cols, allowed)):
-            col.button(p, key=f"nav_{i}", type="primary" if p == cur else "secondary",
-                       on_click=request_nav, args=(p,))
+# ----------------------------------------------------------------------------
+# Non-UCI / Non-Synthetic fallback pages (MTech & xAPI)
+# ----------------------------------------------------------------------------
+def _paginate(df: pd.DataFrame, key: str, page_size: int = 15):
+    total = len(df)
+    pages = max(1, (total + page_size - 1) // page_size)
+    cur = max(1, min(int(st.session_state.get(key, 1)), pages))
+    st.session_state[key] = cur
+    s = (cur - 1) * page_size
+    e = min(s + page_size, total)
+    return df.iloc[s:e].reset_index(drop=True), cur, pages, s, e
 
 
-# ----------------------------------------------------------------------------
-# Page: Data Validation
-# ----------------------------------------------------------------------------
-def page_validation():
-    A, up = get_analysis(), st.session_state.get("upload")
-    page_header("Data Validation", "File checks, a preview of the uploaded records, and how values were processed.", A)
-    if up is None:
-        no_data_message()
+def _pagination_controls(key: str, cur: int, pages: int, s: int, e: int, total: int):
+    if total == 0:
         return
-    if up["error"]:
-        callout("err", f"<b>Could not read {esc(up['name'])}.</b> {esc(up['error'])}")
-        return
-    v, raw = up["val"], up["raw"]
-    ok = not v["errors"]
-    badge = ('<span class="badge b-ok">Passed pipeline requirements</span>' if ok
-             else '<span class="badge b-bad">Cannot be analysed</span>')
-    schema = SCHEMAS[v["kind"]]["name"] if v["kind"] else "unrecognised columns"
-    st.markdown(f'{badge} &nbsp;<span style="font-size:.86rem;color:{MUTED}">{esc(up["name"])} · recognised as '
-                f'{esc(schema)}</span>', unsafe_allow_html=True)
-    cells = v["n"] * max(len(v["used"]), 1)
-    kpis([
-        ("Records", f"{v['n']:,}", "student rows", SAGE_D),
-        ("Columns in file", v["n_cols"], "total", MUTED),
-        ("Indicators used", len(v["used"]), "recognised by pipeline", NAVY2),
-        ("Missing values", f"{v['missing_cells']:,}", f"{pct(v['missing_cells'], cells)} of indicator cells", AMBER),
-        ("Duplicate rows", v["dup_rows"], f"{v['dup_ids']} repeated IDs", AMBER if v["dup_rows"] else SAGE_D),
-    ])
-    if v["errors"]:
-        callout("err", "<b>This dataset cannot be analysed.</b><ul>" +
-                "".join(f"<li>{esc(e)}</li>" for e in v["errors"]) + "</ul>")
-    if v["warnings"]:
-        with st.expander(f"{len(v['warnings'])} item(s) to review", expanded=len(v["warnings"]) <= 2):
-            st.markdown("\n".join(f"- {w}" for w in v["warnings"]))
-    a, b = st.columns([1, 1.25])
-    with a:
-        section_title("Column validation")
-        if v["rows"]:
-            show_df(pd.DataFrame(v["rows"]), height=fit_h(len(v["rows"]), 330))
-            st.caption("Missing = empty cells. Invalid = values not readable as the expected type. Both are filled "
-                       "with the column median during processing.")
-        else:
-            st.caption("No column check is available because the columns were not recognised.")
-    with b:
-        section_title("Dataset preview (as uploaded)")
-        show_df(raw.head(10), height=fit_h(10, 330))
-        st.caption(f"First {min(10, len(raw))} of {len(raw):,} rows, exactly as uploaded.")
-    if A:
-        with st.expander("Processing information"):
-            st.markdown(
-                f"Outliers are clipped to the 1st-99th percentile of each indicator, missing values are filled with "
-                f"the column median, then values are standardised for K-Means (K = {A['metrics']['n_clusters']}). "
-                f"Analysed at {esc(A['built'])}.")
-            show_df(trail_table(A), height=fit_h(len(A["trail"]), 330))
-        st.button("Continue to Class Overview", type="primary", on_click=request_nav, args=("Class Overview",),
-                  key="val_next")
-    elif ok:
-        st.caption("Press Run Analysis in the sidebar to process this file.")
+    c1, c2, c3, c4 = st.columns([2.0, 0.9, 1.2, 0.9])
+    c1.caption(f"Showing {s + 1}–{e} of {total:,} students")
+    with c2:
+        if st.button("< Previous", key=f"{key}_prev", disabled=(cur <= 1), use_container_width=True):
+            st.session_state[key] = cur - 1
+            st.rerun()
+    c3.markdown(
+        f'<div style="text-align:center;font-weight:700;color:#2A1B63;padding-top:.42rem;font-size:.84rem;">Page {cur} of {pages}</div>',
+        unsafe_allow_html=True,
+    )
+    with c4:
+        if st.button("Next >", key=f"{key}_next", disabled=(cur >= pages), use_container_width=True):
+            st.session_state[key] = cur + 1
+            st.rerun()
 
 
-def trail_table(A):
-    rows = []
-    for t in A["trail"]:
-        c = t["col"]
-        rows.append({
-            "Indicator": label(c),
-            "Raw (as uploaded)": "Text converted to 0/1 by the pipeline" if (A["kind"] == "xapi" and c in XAPI_BINARY_MAP) else "Numeric",
-            "Missing values filled (median)": t["imputed"],
-            "Values clipped (1st-99th pct)": t["clipped"],
-            "Clip range": f"{fmt(t['lo'])} to {fmt(t['hi'])}",
-            "Unusual values (IQR rule)": t["outliers"],
-        })
-    return pd.DataFrame(rows)
+def _open_non_uci_profile(row_idx: int):
+    st.session_state["non_uci_student_idx"] = int(row_idx)
+    st.session_state["page"] = "Student Profile"
+    st.rerun()
 
 
-# ----------------------------------------------------------------------------
-# Chart builders
-# ----------------------------------------------------------------------------
-def fig_grade_bar(df, title="Grade distribution", h=270):
-    c = df["Grade"].value_counts()
-    order = [g for g in GRADES + ["Unknown"] if g in c.index or g in GRADES]
-    d = pd.DataFrame({"Grade": order, "Students": [int(c.get(g, 0)) for g in order]})
-    d["Share"] = (d["Students"] / max(len(df), 1) * 100).round(1)
-    fig = px.bar(d, x="Grade", y="Students", color="Grade", color_discrete_map=GRADE_COLORS, text="Students",
-                 custom_data=["Share"])
-    fig.update_traces(hovertemplate="Grade %{x}<br>%{y} students (%{customdata[0]}%)<extra></extra>",
-                      textposition="outside", cliponaxis=False)
-    fig.update_yaxes(range=[0, max(int(d["Students"].max()), 1) * 1.2])
-    return style_fig(fig, h, title)
-
-
-def fig_tier_donut(df, title="Risk tier distribution", h=270):
-    c = df["cluster"].value_counts().reindex(TIERS).fillna(0).astype(int)
-    if c.sum() == 0:
-        return None
-    fig = go.Figure(go.Pie(labels=list(c.index), values=list(c.values), hole=0.55, sort=False,
-                           marker=dict(colors=[TIER_COLORS[t] for t in c.index]),
-                           textinfo="label+percent", hovertemplate="%{label}<br>%{value} students<extra></extra>"))
-    fig.update_layout(uniformtext_minsize=9, uniformtext_mode="hide")
-    return style_fig(fig, h, title)
-
-
-def fig_score_hist(A, color="cluster", title=None, h=270):
-    df, sc = A["df"], A["score_col"]
-    if not has_values(df, sc):
-        return None
-    fig = px.histogram(df, x=sc, color=color, nbins=20, barmode="overlay", opacity=0.75,
-                       color_discrete_map={**TIER_COLORS, **GRADE_COLORS},
-                       category_orders={"cluster": TIERS, "Grade": GRADES},
-                       labels={sc: A["score_label"], "cluster": "Tier"})
-    fig.update_layout(yaxis_title="Students", xaxis_title=A["score_label"])
-    fig.add_vline(x=float(df[sc].mean()), line_dash="dash", line_color=NAVY,
-                  annotation_text=f"Mean {df[sc].mean():.1f}", annotation_position="top")
-    return style_fig(fig, h, title or f"{A['score_label']} distribution", legend=True)
-
-
-def fig_box(df, y, ylabel, by="cluster", title=None, order=TIERS, cmap=None, h=270):
-    if not has_values(df, y):
-        return None
-    fig = px.box(df, x=by, y=y, color=by, points="all", color_discrete_map=cmap or TIER_COLORS,
-                 category_orders={by: order}, hover_data=[c for c in ["Student ID"] if c in df.columns])
-    fig.update_layout(xaxis_title="Risk tier" if by == "cluster" else by, yaxis_title=ylabel)
-    fig.update_traces(marker=dict(size=4, opacity=0.6))
-    return style_fig(fig, h, title or f"{ylabel} by {'risk tier' if by == 'cluster' else by}")
-
-
-def grade_caveat(A):
-    """One visible line plus an optional expander (keeps pages short)."""
-    if A["kind"] == "xapi":
-        st.caption("Grade here is a band of the average engagement count, not an exam grade, and tiers are relative "
-                   "to this class; both support faculty decisions and do not predict outcomes.")
-        long = ("The file holds engagement counts, not exam marks. Grade is a band of the average engagement count "
-                f"({GRADE_RULE}), so Grade F means low recorded engagement relative to those fixed cut-offs and can "
-                "cover a large share of the class.")
-    else:
-        st.caption("Grades come from the AVG column and tiers are relative to this class; both support faculty "
-                   "decisions and do not predict outcomes.")
-        long = (f"Grade bands are derived from the AVG column: {GRADE_RULE}. Grade and risk tier are separate "
-                f"labels: a student can be Grade F and still sit in the {NOT_AT_RISK_TIER} tier.")
-    with st.expander("How grades and tiers are derived"):
-        st.markdown(long + " Tiers compare students within this upload; see Cluster Analysis for the exact method.")
-
-
-# ----------------------------------------------------------------------------
-# Page: Class overview
-# ----------------------------------------------------------------------------
 def page_overview():
-    A = require_data("Class Overview", "A snapshot of the class: risk tiers, grades and score spread.")
+    A = require_data("Class Overview", "A quick snapshot of class performance and risk signals.")
     if A is None:
         return
     df, n = A["df"], A["n"]
-    cnt = df["cluster"].value_counts().reindex(TIERS).fillna(0).astype(int)
-    f_cnt = int((df["Grade"] == "F").sum())
     flagged = int(df["In intervention list"].sum())
-    moderate_kpi = ([("Moderate tier", int(cnt["Moderate"]), pct(cnt["Moderate"], n) + " of class",
-                      TIER_COLORS["Moderate"])] if "Moderate" in cnt.index else [])
+    on_track = n - flagged
+    mean_score = float(df[A["score_col"]].mean())
+    f_cnt = int((df["Grade"] == "F").sum())
+
     kpis([
-        ("Total students", f"{n:,}", "in uploaded file", SAGE_D),
-        ("At-Risk tier", int(cnt["At-Risk"]), pct(cnt["At-Risk"], n) + " of class", TIER_COLORS["At-Risk"]),
-        *moderate_kpi,
-        ("High-Performing", int(cnt["High-Performing"]), pct(cnt["High-Performing"], n) + " of class",
-         TIER_COLORS["High-Performing"]),
-        (f"Mean {A['score_label']}", f"{df[A['score_col']].mean():.1f}", "processed values", NAVY2),
-        ("Grade F", f_cnt, pct(f_cnt, n) + " of class", TERRA),
-        ("Intervention list", flagged, "At-Risk tier or Grade F", NAVY),
-    ])
-    grade_caveat(A)
-    a, b, c = st.columns(3)
-    with a:
-        plot(fig_grade_bar(df), "ov_grade")
-    with b:
-        plot(fig_tier_donut(df), "ov_tier")
-    with c:
-        plot(fig_score_hist(A), "ov_hist")
-    a, b = st.columns([3, 2])
-    with a:
-        section_title("Class statistics (processed values)")
-        stats = df[A["features"] + [A["score_col"]]].describe().T[["mean", "50%", "std", "min", "max"]].round(2)
-        stats.index = [label(c) if c != A["score_col"] else A["score_label"] + " (derived)" for c in stats.index]
-        stats.columns = ["Mean", "Median", "Std. dev.", "Min", "Max"]
-        show_df(stats.reset_index().rename(columns={"index": "Indicator"}), height=fit_h(len(stats), 280))
-        st.caption("Processed = clipped to the 1st-99th percentile and median-filled (details on Data Validation).")
-    with b:
-        plot(fig_box(df, A["score_col"], A["score_label"], h=330), "ov_box")
-    st.button("Review students needing attention", type="primary", on_click=request_nav, args=("At-Risk Students",),
-              key="ov_to_risk")
+        ("👥", "Total Students", f"{n:,}", "In the uploaded file", "#5B41C4"),
+        ("📊", "Avg Academic Score", f"{mean_score:.1f}", A["score_label"], "#6D4AD8"),
+        ("✅", "On Track", pct(on_track, n), f"{on_track:,} of {n:,} students", "#1FA463"),
+        ("⚠️", "Requiring Attention", f"{flagged:,}", f"({pct(flagged, n)})", "#E03E52"),
+        ("📉", "Grade F Count", f"{f_cnt:,}", "below threshold", "#C4831A"),
+    ], four_col=False)
 
+    c_left, c_right = st.columns(2, gap="medium")
+    with c_left:
+        with st.container(border=True):
+            section_title("Performance Tier Distribution")
+            counts = df["cluster"].value_counts().reindex(TIERS).fillna(0).astype(int)
+            fig = go.Figure(go.Pie(
+                labels=list(counts.index),
+                values=list(counts.values),
+                hole=0.62,
+                sort=False,
+                marker=dict(colors=["#1FA463", "#C4831A", "#E03E52"]),
+                textinfo="none",
+                hovertemplate="%{label}: %{value} students<extra></extra>",
+            ))
+            fig.add_annotation(
+                text=f"<b>{n:,}</b><br><span style='font-size:10px;color:#726C8C'>Students</span>",
+                x=0.5, y=0.5, showarrow=False, font=dict(size=16, color="#19113D"),
+            )
+            plot(style_fig(fig, 240, legend=True), "non_uci_donut")
 
-# ----------------------------------------------------------------------------
-# Page: Performance
-# ----------------------------------------------------------------------------
-def page_performance():
-    A = require_data("Performance", "How grades, scores and engagement indicators are distributed across the class.")
-    if A is None:
-        return
-    df, sch = A["df"], SCHEMAS[A["kind"]]
-    grade_caveat(A)
-    tabs = ["Grades & scores", "Key indicators"]
-    if A["quiz_cols"]:
-        tabs.append("Quiz performance")
-    groupers = [c for c in ["Topic", "Semester", "GradeID", "SectionID", "StageID"]
-                if c in df.columns and 1 < df[c].nunique() <= 20]
-    if groupers:
-        tabs.append("Course comparison")
-    tab = dict(zip(tabs, st.tabs(tabs)))
+    with c_right:
+        with st.container(border=True):
+            section_title("Score Progression (Sample Cohort)")
+            d_sc = pd.DataFrame({
+                "Index": np.arange(1, min(n, 30) + 1),
+                "Score": df[A["score_col"]].iloc[:min(n, 30)].astype(float).values,
+            })
+            fig_l = px.line(d_sc, x="Index", y="Score", markers=True)
+            fig_l.update_traces(line_color="#5B41C4", marker=dict(size=6, color="#5B41C4"), fill="tozeroy", fillcolor="rgba(91,65,196,.10)")
+            plot(style_fig(fig_l, 240, legend=False), "non_uci_line")
 
-    with tab["Grades & scores"]:
-        a, b, c = st.columns(3)
-        with a:
-            m = df.groupby(["cluster", "Grade"]).size().reset_index(name="Students")
-            fig = px.bar(m, x="cluster", y="Students", color="Grade", barmode="stack",
-                         color_discrete_map=GRADE_COLORS, category_orders={"cluster": TIERS, "Grade": GRADES})
-            fig.update_layout(xaxis_title="Risk tier")
-            plot(style_fig(fig, 300, "Grades within each risk tier", legend=True), "pf_gt")
-        with b:
-            plot(fig_box(df, A["score_col"], A["score_label"], by="Grade", order=GRADES, cmap=GRADE_COLORS,
-                         title=f"{A['score_label']} by grade", h=300), "pf_sg")
-        with c:
-            plot(fig_score_hist(A, color="Grade", h=300), "pf_hist")
-
-    with tab["Key indicators"]:
-        keys = [c for c in sch["key"] if has_values(df, c)]
-        ind = st.selectbox("Explore another indicator", A["features"], format_func=label, key="pf_ind")
-        cols = st.columns(3)
-        for i, c in enumerate(keys[:2]):
-            with cols[i]:
-                plot(fig_box(df, c, label(c), h=300), f"pf_key_{c}")
-        with cols[2]:
-            if has_values(df, ind):
-                fig = px.histogram(df, x=ind, color="cluster", nbins=20, barmode="overlay", opacity=0.75,
-                                   color_discrete_map=TIER_COLORS, category_orders={"cluster": TIERS},
-                                   labels={ind: label(ind), "cluster": "Tier"})
-                fig.update_layout(yaxis_title="Students")
-                plot(style_fig(fig, 300, f"{label(ind)} distribution", legend=True), "pf_ind_h")
-            else:
-                plot(None)
-        if A["kind"] == "mtech":
-            st.caption("The pipeline has no assignment-marks column; quiz results are in the Quiz performance tab.")
-
-    if A["quiz_cols"]:
-        with tab["Quiz performance"]:
-            q = df.groupby("cluster")[A["quiz_cols"]].mean().reindex(TIERS)
-            long = q.reset_index().melt(id_vars="cluster", var_name="Quiz", value_name="Mean score").dropna()
-            fig = px.line(long, x="Quiz", y="Mean score", color="cluster", markers=True,
-                          color_discrete_map=TIER_COLORS, category_orders={"cluster": TIERS},
-                          labels={"cluster": "Tier"}) if len(long) else None
-            plot(style_fig(fig, 320, "Mean quiz score by risk tier", legend=True) if fig else None, "pf_quiz")
-            st.caption("Quiz columns are shown exactly as uploaded; empty quiz cells are left out of the averages.")
-
-    if groupers:
-        with tab["Course comparison"]:
-            g = st.selectbox("Compare by", groupers, key="pf_group")
-            d = df.groupby(g).agg(Students=(A["id_col"], "count"), Mean=(A["score_col"], "mean"),
-                                  AtRisk=("cluster", lambda s: (s == "At-Risk").mean() * 100)).reset_index()
-            a, b = st.columns(2)
-            with a:
-                fig = px.bar(d, x=g, y="Mean", text=d["Mean"].round(1), color_discrete_sequence=[SAGE_D],
-                             hover_data={"Students": True})
-                fig.update_layout(yaxis_title=A["score_label"])
-                plot(style_fig(fig, 300, f"Mean {A['score_label']} by {g}"), "pf_cg1")
-            with b:
-                fig = px.bar(d, x=g, y="AtRisk", text=d["AtRisk"].round(1), color_discrete_sequence=[TERRA],
-                             hover_data={"Students": True})
-                fig.update_layout(yaxis_title="% of students in At-Risk tier")
-                plot(style_fig(fig, 300, f"At-Risk share by {g}"), "pf_cg2")
-            st.caption("Group sizes can be small; check the Students count in the tooltip before drawing conclusions.")
-
-
-# ----------------------------------------------------------------------------
-# Page: At-risk students
-# ----------------------------------------------------------------------------
-def style_tier(styler, cols):
-    colors = {"At-Risk": "color:#7A2F26;font-weight:700", "Moderate": "color:#7A5A12;font-weight:600",
-              "High-Performing": "color:#2F4A37;font-weight:600"}
-    fn = lambda v: colors.get(v, "")
-    return (styler.map(fn, subset=cols) if hasattr(styler, "map") else styler.applymap(fn, subset=cols))
-
-
-def page_risk():
-    A = require_data("At-Risk Students", "Students who may benefit from a conversation or extra support.")
-    if A is None:
-        return
-    df, sch, idc = A["df"], SCHEMAS[A["kind"]], A["id_col"]
-    fl = df[df["In intervention list"]]
-    both = int((fl["Flag basis"] == "At-Risk tier + Grade F").sum())
-    f_only = int((fl["Flag basis"] == "Grade F only").sum())
-    f_mod = int(((fl["Grade"] == "F") & (fl["cluster"] == NOT_AT_RISK_TIER)).sum())
-    kpis([
-        ("Students flagged", len(fl), pct(len(fl), A["n"]) + " of class", NAVY),
-        ("At-Risk tier", int((df["cluster"] == "At-Risk").sum()), "cluster label", TIER_COLORS["At-Risk"]),
-        ("Grade F", int((df["Grade"] == "F").sum()), "derived grade", TERRA),
-        ("Both flags", both, "highest priority", NAVY2),
-        ("Grade F, not At-Risk tier", f_only, f"{f_mod} are in {NOT_AT_RISK_TIER} tier", AMBER),
-    ])
-    st.caption("Listed: every student in the At-Risk tier or with Grade F (a Grade F student is never left out because "
-               f"their cluster is {NOT_AT_RISK_TIER}). These indicators support faculty decisions and do not predict individual "
-               "outcomes.")
-    with st.expander("How to read this list"):
+    with st.container(border=True):
+        section_title("💡 Class Insights")
         st.markdown(
-            "'Possible indicators' only point out values that are low compared with the rest of this class (below its "
-            "lower quartile). A low value is an association in this data, not a proven cause. The derived score is "
-            "not listed as a reason, because Grade is calculated from it."
-            + (" This dataset has no attendance or quiz-attempt columns, so the closest available indicators "
-               "(participation, resource use, absence days) are shown." if A["kind"] == "xapi" else ""))
-        grade_caveat_text = ("Grade here is an engagement band, so Grade F can cover many students."
-                             if A["kind"] == "xapi" else f"Grade bands: {GRADE_RULE}.")
-        st.markdown(grade_caveat_text)
+            f'<div class="insight-item"><span class="insight-ic">✔️</span><span><b>{flagged:,}</b> students require attention ({esc(pct(flagged, n))} of cohort).</span></div>'
+            f'<div class="insight-item"><span class="insight-ic">✔️</span><span><b>{on_track:,}</b> students are currently on track ({esc(pct(on_track, n))}).</span></div>'
+            f'<div class="insight-item"><span class="insight-ic">✔️</span><span>Average {esc(A["score_label"])} is <b>{mean_score:.1f}</b> with <b>{f_cnt:,}</b> Grade F records.</span></div>',
+            unsafe_allow_html=True,
+        )
+
+
+def page_student_directory():
+    A = require_data("Student Directory", "Search, filter, and inspect student records.")
+    if A is None:
+        return
+    df, idc = A["df"], A["id_col"]
+    n = len(df)
+    flagged_n = int(df["In intervention list"].sum())
+    ok_n = n - flagged_n
+
+    kpis([
+        ("👥", "Total Students", f"{n:,}", "In uploaded file", "#5B41C4"),
+        ("✅", "On Track", f"{ok_n:,}", pct(ok_n, n) + " of students", "#1FA463"),
+        ("⚠️", "Requiring Attention", f"{flagged_n:,}", pct(flagged_n, n) + " of students", "#E03E52"),
+        ("📊", "Avg Score", f"{float(df[A['score_col']].mean()):.1f}", A["score_label"], "#4C6EF5"),
+    ], four_col=True)
+
+    with st.container(border=True):
+        c1, c2, c3 = st.columns([2, 1.5, 1.5])
+        q = c1.text_input("Search student", placeholder="Search by Student ID...", key="dir_non_uci_q", label_visibility="collapsed")
+        tier_opts = ["All Tiers"] + TIERS
+        tier_sel = c2.selectbox("Risk Tier", tier_opts, key="dir_non_uci_tier", label_visibility="collapsed")
+        grade_opts = ["All Grades"] + GRADES
+        grade_sel = c3.selectbox("Grade", grade_opts, key="dir_non_uci_grade", label_visibility="collapsed")
+
+    tiers = TIERS if tier_sel == "All Tiers" else [tier_sel]
+    grades = GRADES if grade_sel == "All Grades" else [grade_sel]
+    sub = df[df["cluster"].isin(tiers) & df["Grade"].isin(grades)].copy().reset_index()
+    if q.strip():
+        s_q = q.strip().lower().replace("student", "").strip()
+        if s_q:
+            mask = (
+                sub[idc].astype(str).str.lower().str.contains(s_q, na=False, regex=False)
+                | (sub["index"] + 1).astype(str).str.contains(s_q, na=False, regex=False)
+            )
+            sub = sub[mask].reset_index(drop=True)
+
+    if sub.empty:
+        callout("note", "No students match the selected search or filters.")
+        return
+
+    page_df, cur, pages, s, e = _paginate(sub, "dir_non_uci_page", page_size=15)
+    rows_html = []
+    for _, r in page_df.iterrows():
+        badge_cls = "pill-red" if r["cluster"] == "At-Risk" else ("pill-amber" if r["cluster"] == "Moderate" else "pill-green")
+        rows_html.append(
+            f"<tr><td><b>{esc(r[idc])}</b></td>"
+            f"<td><span class='pill {badge_cls}'>{esc(r['cluster'])}</span></td>"
+            f"<td><b>{esc(r['Grade'])}</b></td>"
+            f"<td>{float(r[A['score_col']]):.1f}</td>"
+            f"<td>{'Yes' if r['In intervention list'] else 'No'}</td></tr>"
+        )
+    st.markdown(
+        '<div class="ui-table-wrap"><table class="ui-tbl"><thead><tr>'
+        '<th>Student ID</th><th>Risk Tier</th><th>Grade</th><th>Score</th><th>Needs Review</th>'
+        f'</tr></thead><tbody>{"".join(rows_html)}</tbody></table></div>',
+        unsafe_allow_html=True,
+    )
+    _pagination_controls("dir_non_uci_page", cur, pages, s, e, len(sub))
+
+    p_l, p_m, p_r = st.columns([2.2, 1.0, 1.2], gap="small")
+    pick_pos = p_l.selectbox(
+        "Open student profile",
+        list(range(len(page_df))),
+        format_func=lambda k: f"Student {page_df[idc].iat[k]} — {page_df['cluster'].iat[k]}",
+        key="non_uci_dir_open",
+        label_visibility="collapsed",
+    )
+    with p_m:
+        if st.button("View Profile →", key="non_uci_dir_open_btn", type="primary", use_container_width=True):
+            _open_non_uci_profile(int(page_df["index"].iat[int(pick_pos)]))
+    with p_r:
+        export_df = sub.drop(columns=["index", "_reason_cols", "_n_reasons", "pca_x", "pca_y"], errors="ignore")
+        st.download_button(
+            "Download CSV",
+            data=to_csv_bytes(export_df),
+            file_name="edulens_directory.csv",
+            mime="text/csv",
+            key="non_uci_dir_dl",
+            use_container_width=True,
+        )
+
+
+def page_at_risk():
+    A = require_data("At-Risk Students", "Students who need academic attention and recommended actions.")
+    if A is None:
+        return
+    df, idc = A["df"], A["id_col"]
+    fl = df[df["In intervention list"]].copy().reset_index()
+
+    kpis([
+        ("⚠️", "Requiring Attention", f"{len(fl):,}", f"of {A['n']:,} total students", "#E03E52"),
+        ("📉", "Avg Score", f"{float(fl[A['score_col']].mean()):.1f}" if len(fl) else "—", A["score_label"], "#C4831A"),
+        ("🔻", "Lowest Score", f"{float(fl[A['score_col']].min()):.1f}" if len(fl) else "—", "lowest in flagged cohort", "#5B41C4"),
+        ("🎯", "Flag Basis", "Tier / Grade F", "academic & cluster signal", "#1FA463"),
+    ], four_col=True)
+
     if fl.empty:
         callout("ok", "No students are currently flagged.")
         return
 
-    f1, f2, f3 = st.columns([2.2, 1.7, 1.2])
-    basis = f1.multiselect("Flag basis", ["At-Risk tier + Grade F", "At-Risk tier only", "Grade F only"],
-                           default=["At-Risk tier + Grade F", "At-Risk tier only", "Grade F only"], key="rk_basis")
-    tiers = f2.multiselect("Risk tier", TIERS, default=TIERS, key="rk_tier")
-    grades = f3.multiselect("Grade", GRADES, default=GRADES, key="rk_grade")
-
-    cols_ind = [c for c in sch["table"] if c in df.columns]
-    sort_opts = ["Priority (default)", "Derived score"] + [label(c) for c in cols_ind]
-    s0, s1, s2, s3 = st.columns([1.2, 1.4, 1, 2])
-    search = s0.text_input("Search student ID", key="rk_search", placeholder="Part of an ID")
-    sort_by = s1.selectbox("Sort by", sort_opts, key="rk_sort")
-    asc = s2.selectbox("Order", ["Ascending", "Descending"], key="rk_order") == "Ascending"
-    s3.markdown("<div style='height:1.7rem'></div>", unsafe_allow_html=True)
-    only_reasons = s3.checkbox("Only students with an indicator below the class lower quartile", key="rk_reason")
-
-    view = fl[fl["Flag basis"].isin(basis) & fl["cluster"].isin(tiers) & fl["Grade"].isin(grades)]
-    if search.strip():
-        view = view[view[idc].astype(str).str.contains(search.strip(), case=False, na=False, regex=False)]
-    if only_reasons:
-        view = view[view["_n_reasons"] > 0]
-    if sort_by.startswith("Priority"):
-        view = view.sort_values(["Priority", A["score_col"]], ascending=[True, True])
-        if not asc:
-            view = view.iloc[::-1]
-    else:
-        key = A["score_col"] if sort_by == "Derived score" else next(c for c in cols_ind if label(c) == sort_by)
-        view = view.sort_values(key, ascending=asc)
-
-    show = pd.DataFrame({"Student ID": view[idc].values, "Flag basis": view["Flag basis"].values,
-                         "Risk tier": view["cluster"].values, "Risk level": view["risk_level"].values,
-                         "Grade": view["Grade"].values, A["score_label"]: view[A["score_col"]].round(1).values})
-    for c in cols_ind:
-        show[label(c)] = view[c].round(1).values
-    show["Possible indicators"] = view["Reasons"].values
-    st.markdown(f"**{len(view)}** of {len(fl)} flagged students shown")
-    if show.empty:
-        callout("note", "No students match the current filters.")
-    else:
-        st.dataframe(style_tier(show.style.format(precision=1), ["Risk tier"]), use_container_width=True,
-                     hide_index=True, height=fit_h(len(show), 370))
-    st.caption("Processed values (clipped to the 1st-99th percentile, gaps median-filled). Original uploaded values "
-               "are on Student Details.")
-    with st.expander("Chart of the filtered students"):
-        if show.empty:
-            st.markdown('<div class="empty">No students to chart for the current filters.</div>',
-                        unsafe_allow_html=True)
-        else:
-            gcount = view.groupby(["cluster", "Grade"]).size().reset_index(name="Students")
-            fig = px.bar(gcount, x="cluster", y="Students", color="Grade", color_discrete_map=GRADE_COLORS,
-                         category_orders={"cluster": TIERS, "Grade": GRADES}, barmode="stack")
-            fig.update_layout(xaxis_title="Risk tier")
-            st.plotly_chart(style_fig(fig, 260, "Filtered students by tier and grade", legend=True),
-                use_container_width=True, key="rk_chart", theme=None)
+    page_df, cur, pages, s, e = _paginate(fl, "rk_non_uci_page", page_size=15)
+    rows_html = []
+    for _, r in page_df.iterrows():
+        rows_html.append(
+            f"<tr><td><b>{esc(r[idc])}</b></td>"
+            f"<td>{float(r[A['score_col']]):.1f}</td>"
+            f"<td><span class='pill pill-red'>{esc(r['risk_level'])}</span></td>"
+            f"<td>{esc(r['Flag basis'])}</td>"
+            f"<td>{esc(r['Reasons'])}</td></tr>"
+        )
+    st.markdown(
+        '<div class="ui-table-wrap"><table class="ui-tbl"><thead><tr>'
+        '<th>Student ID</th><th>Score</th><th>Risk Level</th><th>Flag Basis</th><th>Main Concern</th>'
+        f'</tr></thead><tbody>{"".join(rows_html)}</tbody></table></div>',
+        unsafe_allow_html=True,
+    )
+    _pagination_controls("rk_non_uci_page", cur, pages, s, e, len(fl))
 
 
-# ----------------------------------------------------------------------------
-# Page: Cluster analysis
-# ----------------------------------------------------------------------------
-def sil_note(s):
-    if s < 0.25:
-        return "Little clear structure: groups overlap a lot."
-    if s < 0.5:
-        return "Weak to moderate separation; treat tiers as a rough guide."
-    return "Clearer separation between groups."
-
-
-def db_note(d):
-    return ("Lower is better. Above about 1: groups are wider than the gaps between them."
-            if d > 1 else "Lower is better. Below 1: groups are fairly compact relative to their gaps.")
-
-
-def metric_card(title, value, note):
-    st.markdown(f'<div class="card" style="border-top:3px solid {AMBER};min-height:9.2rem"><div class="side-label">{esc(title)}</div>'
-                f'<div class="kpi-value">{esc(value)}</div><div class="kpi-sub" style="margin-top:.2rem">{esc(note)}'
-                '</div></div>', unsafe_allow_html=True)
-
-
-def page_cluster():
-    A = require_data("Cluster Analysis", "How the pipeline grouped students and how clear the grouping is.")
+def page_student_profile():
+    A = get_analysis()
     if A is None:
+        page_header("Student Profile", "Detailed academic performance and student record.", None)
+        no_data_message()
         return
-    df, m = A["df"], A["metrics"]
-    extra = ""
-    if A["kind"] == "xapi":
-        extra = (" All indicators are treated as 'higher = stronger' in this ranking, including the absence-over-7-days "
-                 "indicator, because the pipeline averages the normalised values without reversing any column.")
-    st.caption("Tiers are named by ranking the groups on their average normalised score; they are relative to this "
-               "class and are not fixed score bands, quartiles or dropout forecasts.")
-    with st.expander("How groups and tier names are assigned"):
-        st.markdown(
-            "- **Step 1:** each indicator is cleaned (extreme values clipped, gaps filled with the median) and "
-            f"standardised.\n- **Step 2:** K-Means splits students into {m['n_clusters']} groups of similar profiles.\n"
-            "- **Step 3:** every indicator is rescaled to 0-1 across the class and each group gets the average of "
-            "those values for its members. The group with the highest average is named High-Performing, the lowest "
-            f"At-Risk{MODERATE_NOTE}.{extra}")
 
-    sil, dbi = m["silhouette"], m["davies_bouldin"]
-    c1, c2, c3, c4 = st.columns(4)
-    with c1:
-        metric_card("Silhouette score", f"{sil:.3f}", sil_note(sil) + " Range -1 to 1; higher = clearer.")
-    with c2:
-        metric_card("Davies-Bouldin index", f"{dbi:.3f}", db_note(dbi))
-    with c3:
-        metric_card("Clusters (K)", str(m["n_clusters"]), "Fixed by the pipeline (N_CLUSTERS).")
-    with c4:
-        metric_card("PCA variance (2D map)", f"{A['pca_variance'].sum() * 100:.1f}%",
-                    "Share of variation kept by the 2D map; the rest is not visible.")
-    st.caption("These measures describe how well separated the groups are, not prediction accuracy. Students near a "
-               "boundary could reasonably belong to the neighbouring tier.")
-
-    a, b, c = st.columns([1, 1, 1.5])
-    with a:
-        cd = df["cluster"].value_counts().reindex(TIERS).fillna(0).astype(int).reset_index()
-        cd.columns = ["Tier", "Students"]
-        fig = px.bar(cd, x="Tier", y="Students", color="Tier", color_discrete_map=TIER_COLORS, text="Students")
-        fig.update_traces(textposition="outside", cliponaxis=False)
-        fig.update_yaxes(range=[0, max(int(cd["Students"].max()), 1) * 1.2])
-        plot(style_fig(fig, 320, "Cluster distribution"), "cl_dist")
-    with b:
-        lab2tier = df.drop_duplicates("kmeans_label").set_index("kmeans_label")["cluster"].to_dict()
-        sc = pd.DataFrame([(lab2tier.get(int(k), str(k)), v) for k, v in m["cluster_performance_scores"].items()],
-                          columns=["Tier", "Average normalised score"]).set_index("Tier").reindex(TIERS).reset_index()
-        fig = px.bar(sc, x="Tier", y="Average normalised score", color="Tier", color_discrete_map=TIER_COLORS,
-                     text=sc["Average normalised score"].round(3))
-        fig.update_traces(textposition="outside", cliponaxis=False)
-        fig.update_layout(yaxis_range=[0, 1.1])
-        plot(style_fig(fig, 320, "Ranking score that names the tiers (0-1)"), "cl_rank")
-    with c:
-        hover = [x for x in [A["id_col"], A["score_col"], "Grade"] if x in df.columns]
-        fig = px.scatter(df, x="pca_x", y="pca_y", color="cluster", color_discrete_map=TIER_COLORS,
-                         category_orders={"cluster": TIERS}, hover_data=hover,
-                         labels={"pca_x": "Principal component 1", "pca_y": "Principal component 2", "cluster": "Tier"})
-        fig.update_traces(marker=dict(size=8, line=dict(width=0.5, color="white")))
-        plot(style_fig(fig, 320, "Students on a 2D map (PCA)", legend=True), "cl_pca")
-
-    a, b = st.columns([1, 1.1])
-    with a:
-        mm = df[A["features"]].copy()
-        rng = (mm.max() - mm.min()).replace(0, np.nan)
-        norm = ((mm - mm.min()) / rng).fillna(0)
-        heat = norm.groupby(df["cluster"]).mean().reindex(TIERS)
-        heat.columns = [label(x) for x in heat.columns]
-        fig = px.imshow(heat.values, x=list(heat.columns), y=list(heat.index), text_auto=".2f", aspect="auto",
-                        color_continuous_scale=HEAT, zmin=0, zmax=1)
-        fig.update_layout(coloraxis_colorbar=dict(title="0-1"))
-        fig.update_xaxes(tickangle=-40)
-        plot(style_fig(fig, 340, "Cluster comparison (average normalised value)"), "cl_heat")
-    with b:
-        section_title("Cluster characteristics (average processed values)")
-        prof = df.groupby("cluster")[A["features"]].mean().reindex(TIERS).T
-        prof.index = [label(x) for x in prof.index]
-        prof["Class mean"] = df[A["features"]].mean().values
-        show_df(prof.round(2).reset_index().rename(columns={"index": "Indicator"}), height=fit_h(len(prof), 300))
-        sizes = df.groupby("cluster").agg(Students=(A["id_col"], "count"),
-                                          GradeF=("Grade", lambda s: int((s == "F").sum()))).reindex(TIERS).reset_index()
-        sizes.columns = ["Tier", "Students", "Grade F students"]
-        show_df(sizes, height=fit_h(3))
-    if "ari_vs_actual_class" in m:
-        st.caption(f"Agreement with the file's own Class label (H/M/L): adjusted Rand index "
-                   f"{m['ari_vs_actual_class']:.3f}, normalised mutual information {m['nmi_vs_actual_class']:.3f}. "
-                   "Near 0 means little agreement beyond chance; this is agreement, not accuracy.")
-
-
-# ----------------------------------------------------------------------------
-# Page: Model evaluation
-# ----------------------------------------------------------------------------
-def page_model():
-    A = require_data("Model Evaluation", "Cluster-quality checks. K-Means is unsupervised, so there is no accuracy "
-                                         "score or training curve.")
-    if A is None:
-        return
-    df, m = A["df"], A["metrics"]
-    t1, t2, t3 = st.tabs(["Choice of K", "Score distribution" + (" & quiz trend" if A["quiz_cols"] else ""),
-                          "Agreement with provided labels"])
-    with t1:
-        st.caption(f"The pipeline uses K = {m['n_clusters']}. The charts re-run the backend's evaluate_k_values to show "
-                   "how other values of K compare on this data; this does not change the analysis.")
-        if A["k_eval"] is None:
-            with st.spinner("Comparing different numbers of clusters..."):
-                try:
-                    A["k_eval"] = evaluate_k_values(A["X_scaled"])
-                except Exception as exc:
-                    A["k_eval"] = pd.DataFrame()
-                    st.error(f"Could not compute the comparison: {exc}")
-        k = A["k_eval"]
-        if k is None or k.empty:
-            plot(None)
-        else:
-            specs = [("Inertia", "Inertia (lower = tighter; always falls as K grows)"),
-                     ("Silhouette", "Silhouette (higher = clearer separation)"),
-                     ("Davies-Bouldin", "Davies-Bouldin (lower = clearer separation)")]
-            if "Calinski-Harabasz" in k.columns:
-                specs.append(("Calinski-Harabasz", "Calinski-Harabasz (higher = clearer separation)"))
-            cols = st.columns(len(specs))
-            for col, (name, title) in zip(cols, specs):
-                with col:
-                    fig = px.line(k, x="K", y=name, markers=True, color_discrete_sequence=[SAGE_D])
-                    fig.add_vline(x=m["n_clusters"], line_dash="dash", line_color=AMBER,
-                                  annotation_text="K used", annotation_position="top")
-                    fig.update_xaxes(dtick=1)
-                    plot(style_fig(fig, 280, title), f"me_{name}")
-            with st.expander("Values behind the charts"):
-                show_df(k.round(4), height=fit_h(len(k)))
-            st.caption("Different measures can disagree; use them as a sanity check, not as proof that a particular K "
-                       "is correct.")
-    with t2:
-        a, b = st.columns(2)
-        with a:
-            plot(fig_score_hist(A, h=300), "me_hist")
-        with b:
-            if A["quiz_cols"]:
-                q = df.groupby("cluster")[A["quiz_cols"]].mean().reindex(TIERS).reset_index().melt(
-                    id_vars="cluster", var_name="Quiz", value_name="Mean score").dropna()
-                fig = px.line(q, x="Quiz", y="Mean score", color="cluster", markers=True,
-                              color_discrete_map=TIER_COLORS, category_orders={"cluster": TIERS},
-                              labels={"cluster": "Tier"}) if len(q) else None
-                plot(style_fig(fig, 300, "Mean quiz score by tier", legend=True) if fig else None, "me_quiz")
-            else:
-                prof = df.groupby("cluster")[A["features"]].mean().reindex(TIERS).T
-                prof.index = [label(x) for x in prof.index]
-                long = prof.reset_index().melt(id_vars="index", var_name="Tier", value_name="Mean")
-                fig = px.bar(long, x="index", y="Mean", color="Tier", barmode="group",
-                             color_discrete_map=TIER_COLORS, labels={"index": "Indicator"})
-                fig.update_xaxes(tickangle=-35)
-                plot(style_fig(fig, 300, "Average indicator by tier", legend=True), "me_prof")
-    with t3:
-        if "actual_class" in df.columns and df["actual_class"].notna().any():
-            ct = pd.crosstab(df["cluster"], df["actual_class"]).reindex(TIERS)
-            ct = ct[[c for c in ["High", "Medium", "Low"] if c in ct.columns]]
-            a, b, c = st.columns([1, 1, 1.6])
-            with a:
-                metric_card("Adjusted Rand index", f"{m.get('ari_vs_actual_class', float('nan')):.3f}",
-                            "0 = chance-level agreement, 1 = identical grouping.")
-            with b:
-                metric_card("Normalised mutual information", f"{m.get('nmi_vs_actual_class', float('nan')):.3f}",
-                            "0 = no shared information, 1 = identical grouping.")
-            with c:
-                fig = px.imshow(ct.values, x=list(ct.columns), y=list(ct.index), text_auto=True, aspect="auto",
-                                color_continuous_scale=HEAT)
-                fig.update_layout(xaxis_title="Class label in the file", yaxis_title="Assigned tier")
-                plot(style_fig(fig, 280, "Provided class label vs assigned tier"), "me_ct")
-            st.caption("The file's Class label is not used to build the clusters; agreement is not prediction accuracy.")
-        else:
-            callout("note", "This dataset has no recognised class-label column (H / M / L), so there is nothing to "
-                            "compare against.")
-
-
-# ----------------------------------------------------------------------------
-# Page: Indicator summary
-# ----------------------------------------------------------------------------
-def page_indicators():
-    A = require_data("Indicator Summary", "Descriptive comparison of the available indicators across groups.")
-    if A is None:
-        return
-    df, sch = A["df"], SCHEMAS[A["kind"]]
-    st.caption("Descriptive summaries of columns in your file; not formally measured Course Outcome attainment.")
-    group = st.radio("Compare across", ["Risk tier", "Grade"], horizontal=True, key="is_group")
-    by, order, cmap = ("cluster", TIERS, TIER_COLORS) if group == "Risk tier" else ("Grade", GRADES, GRADE_COLORS)
-    present = [o for o in order if (df[by] == o).any()]
-
-    means = df.groupby(by)[A["features"]].mean().reindex(present)
-    long = means.T.copy()
-    long.index = [label(c) for c in long.index]
-    a, b = st.columns([3, 2])
-    with a:
-        fig = px.bar(long.reset_index().melt(id_vars="index", var_name=group, value_name="Mean"),
-                     x="index", y="Mean", color=group, barmode="group", color_discrete_map=cmap,
-                     labels={"index": "Indicator"}, category_orders={group: present})
-        fig.update_xaxes(tickangle=-35)
-        plot(style_fig(fig, 360, f"Average of each indicator by {group.lower()} (processed values)", legend=True),
-             "is_bar")
-    with b:
-        mm = df[A["features"]]
-        rng = (mm.max() - mm.min()).replace(0, np.nan)
-        norm = ((mm - mm.min()) / rng).fillna(0).groupby(df[by]).mean().reindex(present)
-        norm.columns = [label(c) for c in norm.columns]
-        fig = px.imshow(norm.T.values, x=list(norm.index), y=list(norm.columns), text_auto=".2f", aspect="auto",
-                        color_continuous_scale=HEAT, zmin=0, zmax=1)
-        plot(style_fig(fig, 360, "Normalised comparison (0-1, for comparison only)"), "is_heat")
-
-    with st.expander("How each indicator was prepared (raw, processed, normalised, derived)"):
-        show_df(trail_table(A), height=fit_h(len(A["trail"]), 330))
-        st.markdown(
-            "- **Raw:** exactly as uploaded (Student Details and the 'original' export).\n"
-            "- **Processed:** raw values after clipping to the 1st-99th percentile and median imputation; used in "
-            "most charts and tables.\n"
-            "- **Standardised:** processed values rescaled for K-Means; internal only.\n"
-            "- **Normalised 0-1:** processed values rescaled across the class; used for the tier ranking and the "
-            "comparison heatmaps.\n"
-            f"- **Derived:** the score and Grade. {sch['score_note']}")
-
-
-# ----------------------------------------------------------------------------
-# Page: Student details
-# ----------------------------------------------------------------------------
-def page_student():
-    A = require_data("Student Details", "One student's indicators alongside the class, with follow-up considerations.")
-    if A is None:
-        return
     df, orig, idc = A["df"], A["orig"], A["id_col"]
-    dup_ids = df[idc].duplicated(keep=False)
-    options = list(range(len(df)))
-    fmt_fn = lambda i: f"{df[idc].iat[i]}" + (f" (row {i + 1})" if dup_ids.iat[i] else "")
-    i = st.selectbox("Select a student (type to search)", options, format_func=fmt_fn, key="sd_pick")
-    r = df.iloc[i]
+    n = len(df)
+    idx = int(st.session_state.get("non_uci_student_idx", 0))
+    if not (0 <= idx < n):
+        idx = 0
 
-    kpis([
-        ("Student ID", str(r[idc]), "", NAVY),
-        ("Grade", r["Grade"], "derived from score", GRADE_COLORS.get(r["Grade"], MUTED)),
-        ("Risk tier", r["cluster"], f"risk level: {r['risk_level']}", TIER_COLORS.get(r["cluster"], MUTED)),
-        (A["score_label"], f"{r[A['score_col']]:.1f}", f"class mean {df[A['score_col']].mean():.1f}", SAGE_D),
-        ("Intervention list", "Yes" if r["In intervention list"] else "No", r["Flag basis"] or "not flagged",
-         TERRA if r["In intervention list"] else SAGE_D),
-    ])
+    h1, h2 = st.columns([3.4, 1.1])
+    with h1:
+        st.markdown(
+            '<div class="ph"><div><div class="ph-title">Student Profile</div>'
+            '<div class="ph-sub">Detailed academic performance and student record.</div></div></div>',
+            unsafe_allow_html=True,
+        )
+    with h2:
+        st.markdown("<div style='height:.4rem'></div>", unsafe_allow_html=True)
+        if st.button("← Back", key="back_dir_btn", use_container_width=True):
+            request_nav("Student Directory")
+            st.rerun()
 
-    rows, pcts = [], []
-    for c in A["features"]:
-        q1, med = A["quartiles"][c], df[c].median()
-        q3 = df[c].quantile(0.75)
-        v = r[c]
-        pos = "Below class lower quartile" if v < q1 else ("Above class upper quartile" if v > q3 else "Within middle half of class")
-        if A["kind"] == "xapi" and c in XAPI_BINARY_MAP:
-            pos = "-"
-        rows.append({"Indicator": label(c), "Original (as uploaded)": str(orig[c].iat[i]),
-                     "Processed value": fmt(v), "Class median": fmt(med), "Position in class": pos})
-        if df[c].nunique() > 2:
-            pcts.append((label(c), float(df[c].rank(pct=True).iat[i] * 100)))
+    picked = int(st.selectbox(
+        "Select Student",
+        list(range(n)),
+        index=idx,
+        format_func=lambda j: f"Student {df[idc].iat[j]}",
+        key="non_uci_profile_picker",
+        label_visibility="collapsed",
+    ))
+    st.session_state["non_uci_student_idx"] = picked
+    r = df.iloc[picked]
 
-    a, b = st.columns([3, 2])
-    with a:
-        section_title("Indicators: original and processed values")
-        show_df(pd.DataFrame(rows), height=fit_h(len(rows), 400))
-        st.caption("'Original' is the value in your file; 'Processed' is after clipping and median filling, as used in "
-                   "the analysis. They differ only where a value was missing or extreme.")
-    with b:
-        if pcts:
-            d = pd.DataFrame(pcts, columns=["Indicator", "Percentile"])
-            fig = px.bar(d, x="Percentile", y="Indicator", orientation="h", range_x=[0, 100],
-                         color_discrete_sequence=[SAGE_D], text=d["Percentile"].round(0))
-            fig.add_vline(x=50, line_dash="dash", line_color=MUTED, annotation_text="Class median")
-            fig.update_layout(yaxis=dict(autorange="reversed"), xaxis_title="Percentile within this class")
-            plot(style_fig(fig, 350, "Where this student sits in the class"), "sd_pct")
-        else:
-            plot(None)
+    st.markdown(
+        '<div class="profile-grid">'
+        f'<div class="p-stat"><div class="p-stat-k">STUDENT</div><div class="p-stat-v">#{esc(r[idc])}</div><div class="p-stat-s">Record {picked + 1} of {n:,}</div></div>'
+        f'<div class="p-stat"><div class="p-stat-k">RISK TIER</div><div class="p-stat-v">{esc(r["cluster"])}</div><div class="p-stat-s">{esc(r["risk_level"])}</div></div>'
+        f'<div class="p-stat"><div class="p-stat-k">GRADE</div><div class="p-stat-v">{esc(r["Grade"])}</div><div class="p-stat-s">{esc(A["score_label"])}: {float(r[A["score_col"]]):.1f}</div></div>'
+        f'<div class="p-stat"><div class="p-stat-k">REVIEW STATUS</div><div class="p-stat-v">{"Flagged" if r["In intervention list"] else "On Track"}</div><div class="p-stat-s">{esc(r["Flag basis"] or "No flag")}</div></div>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
 
-    rc = r["_reason_cols"]
-    if rc:
-        items = "".join(f"<li><b>{esc(label(c))}:</b> {esc(CONSIDERATIONS.get(c, CONSIDERATIONS['_engagement']))}</li>"
-                        for c in rc)
-        body = "<p>Indicators below the class lower quartile (or absence flag):</p><ul>" + items + "</ul>"
-    elif r["In intervention list"]:
-        body = (f"<p>Flagged by {esc(r['Flag basis'])}, but no single indicator is below the class lower quartile. "
-                "Review the full record before deciding on any action.</p>")
-    else:
-        body = "<p>Not on the intervention list and no indicator is below the class lower quartile.</p>"
-    card("Possible intervention considerations", body)
-    st.caption("Prompts based on this student's recorded indicators relative to the class. They do not explain why a "
-               "value is low and do not predict outcomes; use your own knowledge of the student.")
+    with st.container(border=True):
+        section_title("Student Details")
+        items = "".join(
+            f'<div class="kv-item"><span class="kv-label">{esc(label(c))}</span>'
+            f'<span class="kv-val">{esc(str(orig[c].iat[picked]) if pd.notna(orig[c].iat[picked]) else fmt(r[c]))}</span></div>'
+            for c in A["features"]
+        )
+        st.markdown(f'<div class="detail-kv">{items}</div>', unsafe_allow_html=True)
 
 
 # ----------------------------------------------------------------------------
-# Page: Export
-# ----------------------------------------------------------------------------
-def page_export():
-    A = require_data("Export Reports", "Download results as CSV files for Excel or sharing.")
-    if A is None:
-        return
-    st.caption("Original values are exactly as uploaded; processed values were clipped to the 1st-99th percentile and "
-               "median-filled. Every student file has a Value_Basis column saying which one it holds. Derived score, "
-               "Grade and tiers are always calculated from processed values.")
-    choice = st.radio("Values for student columns",
-                      ["Original uploaded values", "Processed values (used for analysis)"], horizontal=True,
-                      key="ex_basis")
-    basis = "original" if choice.startswith("Original") else "processed"
-    stamp = datetime.now().strftime("%Y%m%d")
-    role = st.session_state.get("role", "")
-    denied = f"<p>Not available for the {esc(role)} role.</p>"
-
-    c1, c2, c3 = st.columns(3)
-    preview = None
-    with c1:
-        if can_export("results"):
-            res = results_table(A, basis)
-            preview = res
-            card("Student results", f"<p>{len(res):,} students · {res.shape[1]} columns</p>")
-            st.download_button("Download student results (CSV)", to_csv_bytes(res),
-                               f"student_results_{basis}_{stamp}.csv", "text/csv", use_container_width=True,
-                               key="dl_res")
-        else:
-            card("Student results", denied)
-    with c2:
-        if can_export("intervention"):
-            flagged = results_table(A, basis, only_flagged=True)
-            preview = flagged if preview is None else preview
-            card("Intervention list", f"<p>{len(flagged):,} students (At-Risk tier or Grade F)</p>")
-            st.download_button("Download intervention list (CSV)", to_csv_bytes(flagged),
-                               f"intervention_list_{basis}_{stamp}.csv", "text/csv", use_container_width=True,
-                               key="dl_flag", disabled=flagged.empty)
-        else:
-            card("Intervention list", denied)
-    with c3:
-        if can_export("summary"):
-            summ = class_summary(A)
-            card("Class summary", f"<p>{len(summ)} rows · counts and quality metrics</p>")
-            st.download_button("Download class summary (CSV)", to_csv_bytes(summ), f"class_summary_{stamp}.csv",
-                               "text/csv", use_container_width=True, key="dl_sum")
-        else:
-            card("Class summary", denied)
-    if preview is not None:
-        with st.expander("Preview of the first rows"):
-            show_df(preview.head(15), height=fit_h(min(len(preview), 15), 330))
-    st.caption("Quiz columns (if present) are never altered by the pipeline and are identical in both versions. "
-               "Exports support faculty decisions and do not predict outcomes.")
-
-
-# ----------------------------------------------------------------------------
-# Extra analysis pages: correlation, classifier comparison, explainability
-# ----------------------------------------------------------------------------
-BALANCE_LABELS = {"none": "No balancing", "class_weight": "Class weights (balanced)",
-                  "smote": "SMOTE oversampling"}
-
-
-def get_extra(A):
-    """Correlation, classifier and SHAP results: computed once per analysis run, then reused by all three pages."""
-    if A.get("extra") is None:
-        with st.spinner("Running the correlation, classifier and explainability analysis (about 10 seconds)..."):
-            try:
-                A["extra"] = run_dashboard_analysis(A["X_scaled"], A["df"]["kmeans_label"], A["features"], A["df"])
-            except Exception as exc:
-                A["extra"] = {"correlation": None, "balance": None, "classifiers": None, "best": None,
-                              "explanation": None, "notes": [], "errors": {"all": str(exc)}, "seconds": 0,
-                              "settings": {}}
-    return A["extra"]
-
-
-def extra_unavailable(ex, section):
-    """Show a plain message and return True when a section could not be computed."""
-    msg = ex["errors"].get(section) or ex["errors"].get("all")
-    if msg or ex.get(section) is None:
-        callout("warn", "<b>This analysis could not be computed for this dataset.</b> " + esc(msg or "No result."))
-        return True
-    return False
-
-
-def heat_corr(matrix, title, key):
-    names = [label(c) for c in matrix.columns]
-    fig = px.imshow(matrix.values, x=names, y=names, zmin=-1, zmax=1, color_continuous_scale="RdBu_r",
-                    text_auto=".2f", aspect="auto")
-    fig.update_xaxes(tickangle=-40)
-    plot(style_fig(fig, 520, title), key)
-
-
-def page_correlation():
-    A = require_data("Correlation Analysis", "How strongly the indicators move together (Pearson and Spearman).")
-    if A is None:
-        return
-    ex = get_extra(A)
-    if extra_unavailable(ex, "correlation"):
-        return
-    corr = ex["correlation"]
-    pairs = corr["high_pairs"]
-    kpis([("Indicators compared", len(corr["pearson"].columns), "numeric indicators", NAVY),
-          ("Strongly related pairs", len(pairs), f"correlation of {corr['threshold']:.1f} or more (either method)",
-           AMBER)])
-    t1, t2, t3 = st.tabs(["Pearson", "Spearman", "Strongly related pairs"])
-    with t1:
-        heat_corr(corr["pearson"], "Pearson correlation", "co_pearson")
-        st.caption("Pearson measures a straight-line relationship: +1 means two indicators rise together, -1 means "
-                   "one rises as the other falls, 0 means no straight-line link.")
-    with t2:
-        heat_corr(corr["spearman"], "Spearman correlation", "co_spearman")
-        st.caption("Spearman compares rankings, so it is less affected by extreme values and also captures steady "
-                   "curved relationships.")
-    with t3:
-        if pairs.empty:
-            callout("note", f"No pair of indicators reaches a correlation of {corr['threshold']:.1f}, so the "
-                            "indicators carry mostly separate information.")
-        else:
-            v = pairs.copy()
-            v["Feature A"] = v["Feature A"].map(label)
-            v["Feature B"] = v["Feature B"].map(label)
-            show_df(v.round(2), height=fit_h(len(v), 360))
-            st.caption("Strongly related indicators carry overlapping information. A strong correlation shows that "
-                       "two indicators move together, not that one causes the other.")
-    if corr["dropped_constant"]:
-        st.caption("Left out because every student has the same value: "
-                   + ", ".join(label(c) for c in corr["dropped_constant"]) + ".")
-
-
-def page_classifiers():
-    A = require_data("Classifier Comparison", "How well standard classifiers can learn the groups K-Means found.")
-    if A is None:
-        return
-    ex = get_extra(A)
-    if extra_unavailable(ex, "classifiers"):
-        return
-    tbl, best, bal, cfg = ex["classifiers"], ex["best"], ex["balance"], ex["settings"]
-    cards = [("Best model", best["Model"], BALANCE_LABELS.get(best["Balance"], best["Balance"]), NAVY),
-             ("F1 score", f"{best['F1']:.3f}", "macro average, cross-validated", SAGE_D),
-             ("Accuracy", f"{best['Accuracy']:.3f}", "students placed in their own group", AMBER)]
-    if bal is not None:
-        cards.append(("Group size ratio", f"{bal['imbalance_ratio']:.2f}", "largest group / smallest group", NAVY2))
-    kpis(cards)
-    callout("note", "The group labels come from K-Means on the same indicators, so a high score shows that the "
-                    "groups are easy to learn, not that the model predicts something independent.")
-
-    modes = list(dict.fromkeys(tbl["Balance"]))
-    mode = st.radio("Imbalance handling", modes, format_func=lambda m: BALANCE_LABELS.get(m, m), horizontal=True,
-                    key="cc_mode")
-    view = tbl[tbl["Balance"] == mode].sort_values("F1", ascending=False)
-    cols = ["Model", "Accuracy", "Balanced Accuracy", "Precision", "Recall", "F1", "F1 (std)"]
-    show = view[cols].rename(columns={"F1 (std)": "F1 spread (std)"}).round(3)
-    show_df(show, height=fit_h(len(show), 260))
-    st.caption(f"Scores are averages over cross-validation ({cfg.get('cv', 5)} folds, repeated "
-               f"{cfg.get('repeats', 1)} times). Precision, recall and F1 are averaged over groups so a small group "
-               "counts as much as a large one. The spread shows how much the score moves between folds.")
-
-    plot_df = tbl.copy()
-    plot_df["Imbalance handling"] = plot_df["Balance"].map(lambda m: BALANCE_LABELS.get(m, m))
-    fig = px.bar(plot_df, x="Model", y="F1", color="Imbalance handling", barmode="group",
-                 color_discrete_sequence=[NAVY, SAGE_D, AMBER])
-    fig.update_yaxes(range=[0, 1.05])
-    plot(style_fig(fig, 320, "F1 score by model and imbalance handling", legend=True), "cc_bar")
-    for n in ex["notes"][:-1]:
-        st.caption(n)
-    st.caption("Small differences between models or between imbalance settings are usually within the fold-to-fold "
-               "spread and should not be over-interpreted, especially on small classes.")
-
-
-def page_explain():
-    A = require_data("Explainability", "Which indicators separate the groups (SHAP values from a Random Forest).")
-    if A is None:
-        return
-    ex = get_extra(A)
-    if extra_unavailable(ex, "explanation"):
-        return
-    e = ex["explanation"]
-    imp = relabel_importance(e["importance"], A["df"]["kmeans_label"], A["df"]["cluster"])
-    imp["Feature"] = imp["Feature"].map(label)
-    if e["method"] != "shap":
-        callout("note", "The shap package is not installed, so permutation importance is shown instead. It answers "
-                        "the same question: how much does each indicator matter for telling the groups apart.")
-    top = imp.head(12).iloc[::-1]
-    tier_cols = [c for c in imp.columns if c not in ("Feature", "Mean |impact|")]
-    # With two groups SHAP gives both groups the same value, so a stacked bar would just repeat it.
-    same = len(tier_cols) == 2 and np.allclose(imp[tier_cols[0]], imp[tier_cols[1]])
-    split = bool(tier_cols) and not same
-    fig = go.Figure()
-    if split:
-        for c in tier_cols:
-            fig.add_bar(y=top["Feature"], x=top[c], name=c, orientation="h", marker_color=TIER_COLORS.get(c))
-        fig.update_layout(barmode="stack")
-    else:
-        fig.add_bar(y=top["Feature"], x=top["Mean |impact|"], orientation="h", marker_color=NAVY, name="Importance")
-    fig.update_xaxes(title="Average impact on the group assignment" if tier_cols else "Permutation importance")
-    plot(style_fig(fig, 440, "Indicators that matter most for the groups", legend=split), "ex_bar")
-    st.caption("A longer bar means the indicator matters more for telling the groups apart. "
-               + ("With two groups SHAP gives the same value for both, so one bar per indicator is shown. "
-                  if same else "With SHAP, the colours split each bar by group. ")
-               + "The model is trained to reproduce the K-Means groups, so this explains how "
-               "the groups were formed, not what causes good or poor performance.")
-    with st.expander("Values behind the chart"):
-        show_df(imp.round(4), height=fit_h(len(imp), 360))
-
-
-# ----------------------------------------------------------------------------
-# Router
+# Router & Entrypoint
 # ----------------------------------------------------------------------------
 ROUTES = {
-    "Data Validation": page_validation, "Class Overview": page_overview,
-    "Performance": page_performance, "At-Risk Students": page_risk, "Cluster Analysis": page_cluster,
-    "Model Evaluation": page_model, "Correlation Analysis": page_correlation,
-    "Classifier Comparison": page_classifiers, "Explainability": page_explain,
-    "Indicator Summary": page_indicators, "Student Details": page_student,
-    "Export Reports": page_export,
+    "Class Overview": page_overview,
+    "Student Directory": page_student_directory,
+    "At-Risk Students": page_at_risk,
+    "Student Profile": page_student_profile,
 }
 
 
 def _streamlit_compat():
-    """Streamlit 1.50+ replaces use_container_width with width="stretch"; support both."""
     try:
         major, minor = (int(x) for x in st.__version__.split(".")[:2])
     except ValueError:
@@ -1739,13 +1369,61 @@ def _streamlit_compat():
             if k.pop("use_container_width", False):
                 k["width"] = "stretch"
             return _fn(*a, **k)
+
         wrapped._edulens_wrapped = True
         setattr(st, name, wrapped)
 
 
+def in_uci_mode():
+    A = get_analysis()
+    return A is not None and A.get("kind") == "uci"
+
+
+def in_synthetic_mode():
+    A = get_analysis()
+    return A is not None and A.get("kind") == "synthetic"
+
+
+def ui_pages(base):
+    if not base:
+        return []
+    if in_uci_mode():
+        return [p for p in U.UCI_PAGES if p in base]
+    if in_synthetic_mode():
+        return [p for p in S.SYNTHETIC_PAGES if p in base]
+    return [p for p in base if p in ROUTES]
+
+
+def bind_sub_dashboards():
+    helpers = dict(
+        page_header=page_header,
+        kpis=kpis,
+        callout=callout,
+        section_title=section_title,
+        plot=plot,
+        style_fig=style_fig,
+        show_df=show_df,
+        fit_h=fit_h,
+        esc=esc,
+        request_nav=request_nav,
+        NAVY=NAVY,
+        SAGE=SAGE,
+        AMBER=AMBER,
+        TERRA=TERRA,
+        MUTED=MUTED,
+        HEAT=HEAT,
+    )
+    U.bind(**helpers)
+    S.bind(**helpers)
+
+
 def main():
-    st.set_page_config(page_title=f"{PRODUCT_NAME} | Student Analytics", page_icon=None, layout="wide",
-                       initial_sidebar_state="expanded")
+    st.set_page_config(
+        page_title=f"{PRODUCT_NAME} | Student Analytics",
+        page_icon=None,
+        layout="wide",
+        initial_sidebar_state="expanded",
+    )
     _streamlit_compat()
     init_state()
     inject_css(st.session_state["authenticated"])
@@ -1753,16 +1431,26 @@ def main():
         login_page()
         return
 
-    # Everything below is reachable only after a successful sign-in.
-    allowed = allowed_pages()
+    bind_sub_dashboards()
+    allowed = ui_pages(allowed_pages())
     if st.session_state.get("page") not in allowed:
         st.session_state["page"] = allowed[0] if allowed else DEFAULT_PAGE
-    sidebar()                      # may start an analysis and change the page
+    sidebar()
+    allowed = ui_pages(allowed_pages())
+    if st.session_state.get("page") not in allowed:
+        st.session_state["page"] = allowed[0] if allowed else DEFAULT_PAGE
     if not allowed:
         st.error("Your role does not have access to any page.")
         return
-    navbar(allowed)
-    ROUTES[st.session_state["page"]]()
+
+    if in_uci_mode():
+        routes = U.ROUTES
+    elif in_synthetic_mode():
+        routes = S.ROUTES
+    else:
+        routes = ROUTES
+    target_page = st.session_state["page"]
+    routes.get(target_page, page_overview)()
 
 
 if __name__ == "__main__":
